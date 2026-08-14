@@ -241,7 +241,7 @@ func (s *Server) dispatch(req Request) Response {
 		if req.Path == "" {
 			return Response{OK: false, Error: "queue requires a path"}
 		}
-		s.disp.Send(QueueMsg{Path: req.Path})
+		s.disp.Send(QueueMsg{Path: req.Path, Next: req.Next})
 		return Response{OK: true}
 
 	case "theme":

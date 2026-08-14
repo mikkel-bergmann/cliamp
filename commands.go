@@ -722,11 +722,14 @@ func queueCommand() *cli.Command {
 		Name:      "queue",
 		Usage:     "queue a track for playback",
 		ArgsUsage: "</path/to/file.mp3>",
+		Flags: []cli.Flag{
+			&cli.BoolFlag{Name: "next", Usage: "queue as the next track to play"},
+		},
 		Action: func(ctx context.Context, c *cli.Command) error {
 			if c.Args().Len() == 0 {
 				return fmt.Errorf("usage: cliamp queue /path/to/file.mp3")
 			}
-			_, err := ipcSend(ipc.Request{Cmd: "queue", Path: c.Args().First()})
+			_, err := ipcSend(ipc.Request{Cmd: "queue", Path: c.Args().First(), Next: c.Bool("next")})
 			return err
 		},
 	}
