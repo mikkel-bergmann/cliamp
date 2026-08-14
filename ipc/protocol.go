@@ -13,6 +13,7 @@ type Request struct {
 	Value    float64  `json:"value,omitempty"`
 	Playlist string   `json:"playlist,omitempty"`
 	Path     string   `json:"path,omitempty"`
+	Next     bool     `json:"next,omitempty"`
 	Name     string   `json:"name,omitempty"`
 	Band     int      `json:"band,omitempty"`
 	Sub      string   `json:"sub,omitempty"`
@@ -100,7 +101,11 @@ type LoadMsg struct {
 }
 
 // QueueMsg requests queuing a file path for playback.
-type QueueMsg struct{ Path string }
+// If Next is set, the track is also placed in the play-next queue.
+type QueueMsg struct {
+	Path string
+	Next bool
+}
 
 // ThemeMsg requests changing the TUI theme by name.
 // Reply receives confirmation or error if theme not found.

@@ -172,18 +172,30 @@ func TestDispatchQueueMissingPath(t *testing.T) {
 }
 
 func TestDispatchQueue(t *testing.T) {
-	disp := &captureDispatcher{}
-	s := newTestServer(disp)
-	resp := s.dispatch(Request{Cmd: "queue", Path: "/music/song.mp3"})
-	if !resp.OK {
-		t.Fatalf("OK = false, err=%q", resp.Error)
+	tests := []struct {
+		name string
+		req  Request
+		want QueueMsg
+	}{
+		{"append by default", Request{Cmd: "queue", Path: "/music/song.mp3"}, QueueMsg{Path: "/music/song.mp3"}},
+		{"play next", Request{Cmd: "queue", Path: "/music/song.mp3", Next: true}, QueueMsg{Path: "/music/song.mp3", Next: true}},
 	}
-	got, ok := disp.last.(QueueMsg)
-	if !ok {
-		t.Fatalf("got %T, want QueueMsg", disp.last)
-	}
-	if got.Path != "/music/song.mp3" {
-		t.Errorf("Path = %q, want /music/song.mp3", got.Path)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			disp := &captureDispatcher{}
+			s := newTestServer(disp)
+			resp := s.dispatch(tt.req)
+			if !resp.OK {
+				t.Fatalf("OK = false, err=%q", resp.Error)
+			}
+			got, ok := disp.last.(QueueMsg)
+			if !ok {
+				t.Fatalf("got %T, want QueueMsg", disp.last)
+			}
+			if got != tt.want {
+				t.Errorf("QueueMsg = %+v, want %+v", got, tt.want)
+			}
+		})
 	}
 }
 

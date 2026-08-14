@@ -188,6 +188,7 @@ cliamp volume -5                       # adjust volume (dB)
 cliamp seek 30                         # seek to position (seconds)
 cliamp load "Playlist Name"            # load a playlist
 cliamp queue /path/to/file.mp3         # queue a track
+cliamp queue --next /path/to/file.mp3  # queue as the next track to play
 cliamp shuffle [on|off|toggle]         # toggle or set shuffle
 cliamp repeat [off|all|one|cycle]      # set or cycle repeat mode
 cliamp mono [on|off|toggle]            # toggle or set mono output

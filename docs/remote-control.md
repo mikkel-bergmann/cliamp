@@ -65,6 +65,7 @@ cliamp seek 30               # seek to position in seconds
 ```sh
 cliamp load "Playlist Name"  # load a playlist into the player
 cliamp queue /path/to.mp3    # queue a single track
+cliamp queue --next /path/to.mp3  # queue it as the next track to play
 ```
 
 ## Spectrum Streaming
@@ -106,6 +107,7 @@ Request format:
 {"cmd": "volume", "value": -5}
 {"cmd": "load", "playlist": "Star Wars OT"}
 {"cmd": "queue", "path": "/path/to/file.mp3"}
+{"cmd": "queue", "path": "/path/to/file.mp3", "next": true}
 ```
 
 Response format:

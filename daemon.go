@@ -149,6 +149,9 @@ func (d *daemon) Send(msg any) {
 
 	case ipc.QueueMsg:
 		d.playlist.Add(playlist.TrackFromPath(m.Path))
+		if m.Next {
+			d.playlist.Queue(d.playlist.Len() - 1)
+		}
 
 	case ipc.ThemeMsg:
 		reply(m.Reply, ipc.Response{OK: false, Error: "theme not available in headless mode"})

@@ -18,7 +18,7 @@ The daemon exposes the same IPC surface as the TUI. See [Remote Control](remote-
 - Playback: `play`, `pause`, `toggle`, `stop`, `next`, `prev`
 - Position: `seek`, `volume`, `speed`
 - Playback modes: `shuffle`, `repeat`, `mono`
-- Library: `load "Name"`, `queue /path/to.mp3`
+- Library: `load "Name"`, `queue /path/to.mp3`, `queue --next /path/to.mp3`
 - Audio: `eq <preset>`, `eq --band N <dB>`, `device <name|list>`
 - Status: `status`, `status --json`
 

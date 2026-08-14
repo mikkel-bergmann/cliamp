@@ -871,6 +871,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case ipc.QueueMsg:
 		t := playlist.TrackFromPath(msg.Path)
 		m.playlist.Add(t)
+		if msg.Next {
+			m.playlist.Queue(m.playlist.Len() - 1)
+		}
 		m.loadedPlaylist = ""
 		m.addToHeaderState([]playlist.Track{t})
 		m.notifyAll()
