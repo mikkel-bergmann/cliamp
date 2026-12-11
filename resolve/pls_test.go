@@ -1,6 +1,8 @@
 package resolve
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -34,12 +36,29 @@ Version=2
 	if entries[0].Num != 1 {
 		t.Errorf("entry[0].Num = %d, want 1", entries[0].Num)
 	}
+	if entries[0].Length != -1 {
+		t.Errorf("entry[0].Length = %d, want -1", entries[0].Length)
+	}
+	if !entries[0].HasLength {
+		t.Error("entry[0].HasLength = false, want true")
+	}
 
 	if entries[1].File != "http://radio.example.com/stream2" {
 		t.Errorf("entry[1].File = %q", entries[1].File)
 	}
 	if entries[1].Title != "Station Two" {
 		t.Errorf("entry[1].Title = %q", entries[1].Title)
+	}
+}
+
+func TestParsePLSBOM(t *testing.T) {
+	input := "\xef\xbb\xbfFile1=http://radio.example.com/stream1\nTitle1=Station One\n"
+	entries, err := parsePLS(strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("parsePLS error: %v", err)
+	}
+	if len(entries) != 1 || entries[0].File != "http://radio.example.com/stream1" {
+		t.Fatalf("got entries %+v, want 1 entry for stream1", entries)
 	}
 }
 
@@ -173,6 +192,46 @@ func TestPlsEntriesToTracksCollapsesMirrors(t *testing.T) {
 	}
 }
 
+func TestPlsEntriesToTracksTitlelessStreamIsLive(t *testing.T) {
+	tracks := plsEntriesToTracks([]plsEntry{{
+		Num:       1,
+		File:      "http://radio.example.com/stream",
+		Length:    -1,
+		HasLength: true,
+	}})
+	if len(tracks) != 1 || !tracks[0].Stream || !tracks[0].Realtime {
+		t.Fatalf("tracks = %+v, want one live stream", tracks)
+	}
+}
+
+func TestPlsEntriesToTracksFiniteHTTPEntry(t *testing.T) {
+	tracks := plsEntriesToTracks([]plsEntry{{
+		Num:       1,
+		File:      "http://media.example.com/episode.mp3",
+		Length:    180,
+		HasLength: true,
+	}})
+	if len(tracks) != 1 {
+		t.Fatalf("len(tracks) = %d, want 1", len(tracks))
+	}
+	if tracks[0].Realtime || tracks[0].DurationSecs != 180 {
+		t.Fatalf("track = %+v, want finite 180-second HTTP entry", tracks[0])
+	}
+}
+
+func TestPlsEntriesToTracksMissingLengthsAreNotAssumedLive(t *testing.T) {
+	tracks := plsEntriesToTracks([]plsEntry{
+		{Num: 1, File: "http://media.example.com/one.mp3", Title: "One"},
+		{Num: 2, File: "http://media.example.com/two.mp3", Title: "Two"},
+	})
+	if len(tracks) != 2 {
+		t.Fatalf("len(tracks) = %d, want 2 finite entries", len(tracks))
+	}
+	if tracks[0].Realtime || tracks[1].Realtime {
+		t.Fatalf("tracks = %+v, want missing lengths left unclassified", tracks)
+	}
+}
+
 func TestPlsEntriesToTracksMultipleTracks(t *testing.T) {
 	// Mixed local/remote entries should produce individual tracks
 	entries := []plsEntry{
@@ -205,5 +264,48 @@ func TestHumanizeBasename(t *testing.T) {
 				t.Errorf("humanizeBasename(%q) = %q, want %q", tt.input, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestResolveLocalPLSRelativePaths(t *testing.T) {
+	dir := t.TempDir()
+	plsDir := filepath.Join(dir, "playlists")
+	if err := os.Mkdir(plsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(plsDir, "mix.pls")
+	content := "[playlist]\nFile1=song.mp3\nFile2=../music/other.mp3\nFile3=/abs/track.mp3\nFile4=http://example.com/stream\nNumberOfEntries=4\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tracks, err := resolveLocalPLS(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		filepath.Join(plsDir, "song.mp3"),
+		filepath.Join(dir, "music", "other.mp3"),
+		"/abs/track.mp3",
+		"http://example.com/stream",
+	}
+	if len(tracks) != len(want) {
+		t.Fatalf("got %d tracks, want %d", len(tracks), len(want))
+	}
+	for i, w := range want {
+		if tracks[i].Path != w {
+			t.Errorf("track %d path = %q, want %q", i, tracks[i].Path, w)
+		}
+	}
+}
+
+func TestParsePLSBOMOnlyStrippedOnFirstLine(t *testing.T) {
+	input := "File1=http://radio.example.com/stream1\n\xef\xbb\xbfFile1=http://radio.example.com/other\n"
+	entries, err := parsePLS(strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("parsePLS error: %v", err)
+	}
+	if len(entries) != 1 || entries[0].File != "http://radio.example.com/stream1" {
+		t.Fatalf("got entries %+v, want 1 entry for stream1", entries)
 	}
 }

@@ -3,9 +3,104 @@ package model
 import (
 	"strings"
 	"testing"
+	"time"
 
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/bjarneo/cliamp/favorites"
 	"github.com/bjarneo/cliamp/playlist"
+	"github.com/bjarneo/cliamp/provider"
 )
+
+func TestRestrictedMarkersAreViewOnly(t *testing.T) {
+	track := playlist.Track{Title: "Members Only", Artist: "Creator", Restricted: true}
+	if got := trackViewName(track); got != "Creator - Members Only [E]" {
+		t.Fatalf("trackViewName = %q", got)
+	}
+	if track.Title != "Members Only" {
+		t.Fatalf("track title mutated to %q", track.Title)
+	}
+
+	album := provider.AlbumInfo{Name: "Members Only", Restricted: true}
+	if got := albumViewName(album); got != "Members Only [E]" {
+		t.Fatalf("albumViewName = %q", got)
+	}
+	if album.Name != "Members Only" {
+		t.Fatalf("album name mutated to %q", album.Name)
+	}
+
+	plain := playlist.Track{Title: "Open Show", Artist: "Creator"}
+	if got := trackViewName(plain); got != "Creator - Open Show" {
+		t.Fatalf("unrestricted trackViewName = %q", got)
+	}
+	if got := albumViewName(provider.AlbumInfo{Name: "Open Show"}); got != "Open Show" {
+		t.Fatalf("unrestricted albumViewName = %q", got)
+	}
+}
+
+func TestPodcastEpisodeViewNameOmitsShow(t *testing.T) {
+	track := playlist.Track{
+		Title: "#42 — A Better Episode", Artist: "The Example Podcast",
+		Album:        "The Example Podcast",
+		ProviderMeta: map[string]string{provider.MetaPodcastFeed: "https://example.com/feed.xml"},
+	}
+	if got := trackViewName(track); got != "#42 — A Better Episode" {
+		t.Errorf("podcast row = %q", got)
+	}
+	if track.Title != "#42 — A Better Episode" || track.Artist != track.Album {
+		t.Errorf("podcast metadata changed: %+v", track)
+	}
+	track.ProviderMeta = nil
+	if got := trackViewName(track); got != "The Example Podcast - #42 — A Better Episode" {
+		t.Errorf("other track row = %q", got)
+	}
+}
+
+func TestPodcastEpisodeViewNameTrimsPublisherPrefix(t *testing.T) {
+	for _, tt := range []struct {
+		name, title, album, artist, want string
+	}{
+		{"hyphen", "The Example Podcast - #42 — A Better Episode", "The Example Podcast", "The Example Podcast", "#42 — A Better Episode"},
+		{"em dash", "The Long Show — An Episode", "The Long Show", "The Long Show", "An Episode"},
+		{"album name", "Feed Name: An Episode", "Feed Name", "Directory Name", "An Episode"},
+		{"artist fallback", "Feed Name | An Episode", "", "Feed Name", "An Episode"},
+		{"no show prefix", "#42 — A Better Episode", "The Example Podcast", "The Example Podcast", "#42 — A Better Episode"},
+		{"partial show name", "The Example Podcasts - Episode", "The Example Podcast", "The Example Podcast", "The Example Podcasts - Episode"},
+		{"no suffix", "The Long Show - ", "The Long Show", "The Long Show", "The Long Show - "},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			track := playlist.Track{
+				Title: tt.title, Album: tt.album, Artist: tt.artist,
+				ProviderMeta: map[string]string{provider.MetaPodcastFeed: "https://example.com/feed.xml"},
+			}
+			if got := trackViewName(track); got != tt.want {
+				t.Errorf("trackViewName = %q, want %q", got, tt.want)
+			}
+			if track.Title != tt.title {
+				t.Errorf("publisher title changed to %q", track.Title)
+			}
+		})
+	}
+}
+
+func TestPodcastNowPlayingKeepsShowName(t *testing.T) {
+	track := playlist.Track{
+		Title: "The Example Podcast - Episode 42", Artist: "The Example Podcast",
+		Album:        "The Example Podcast",
+		ProviderMeta: map[string]string{provider.MetaPodcastFeed: "https://example.com/feed.xml"},
+	}
+	if got := trackViewName(track); got != "Episode 42" {
+		t.Fatalf("playlist row = %q, want episode only", got)
+	}
+	if got, want := trackInfoName(track, ""), track.DisplayName()+" · "+track.Album; got != want {
+		t.Errorf("now-playing name = %q, want %q", got, want)
+	}
+	track.Restricted = true
+	if got, want := trackInfoName(track, ""), track.DisplayName()+restrictedViewSuffix+" · "+track.Album; got != want {
+		t.Errorf("restricted now-playing name = %q, want %q", got, want)
+	}
+}
 
 func TestFormatTrackTime(t *testing.T) {
 	tests := []struct {
@@ -30,30 +125,6 @@ func TestFormatTrackTime(t *testing.T) {
 	}
 }
 
-func TestFormatPlaylistDuration(t *testing.T) {
-	tests := []struct {
-		secs int
-		want string
-	}{
-		{0, ""},
-		{-1, ""},
-		{45, "45s"},
-		{59, "59s"},
-		{60, "1m"},
-		{600, "10m"},
-		{3540, "59m"},
-		{3600, "1h"},
-		{3660, "1h 1m"},
-		{7200, "2h"},
-		{7320, "2h 2m"},
-	}
-	for _, tt := range tests {
-		if got := formatPlaylistDuration(tt.secs); got != tt.want {
-			t.Errorf("formatPlaylistDuration(%d) = %q, want %q", tt.secs, got, tt.want)
-		}
-	}
-}
-
 func TestPlaylistLabel(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -62,7 +133,7 @@ func TestPlaylistLabel(t *testing.T) {
 		want   string
 	}{
 		{
-			"name only when both unknown",
+			"name only when no tracks",
 			"  ",
 			playlist.PlaylistInfo{Name: "Mix"},
 			"  Mix",
@@ -74,16 +145,40 @@ func TestPlaylistLabel(t *testing.T) {
 			"> Mix · 12 tracks",
 		},
 		{
-			"duration only",
+			"duration shown for static playlists",
 			"  ",
 			playlist.PlaylistInfo{Name: "Mix", DurationSecs: 3660},
 			"  Mix · 1h 1m",
 		},
 		{
-			"both",
+			"tracks and duration both shown",
 			"  ",
 			playlist.PlaylistInfo{Name: "Mix", TrackCount: 12, DurationSecs: 2700},
 			"  Mix · 12 tracks · 45m",
+		},
+		{
+			"duration hidden for dir-backed playlists",
+			"  ",
+			playlist.PlaylistInfo{Name: "Mix", TrackCount: 12, DurationSecs: 2700, DirSourceCount: 2},
+			"  Mix · 12 tracks",
+		},
+		{
+			"favorites shows zero count",
+			"  ",
+			playlist.PlaylistInfo{ID: favorites.PlaylistName, Name: favorites.PlaylistName},
+			"  Favorites · 0 tracks",
+		},
+		{
+			"provider favorites with unknown count",
+			"  ",
+			playlist.PlaylistInfo{ID: "account:favorites", Name: favorites.PlaylistName},
+			"  Favorites",
+		},
+		{
+			"favorites with tracks",
+			"  ",
+			playlist.PlaylistInfo{Name: favorites.PlaylistName, TrackCount: 3},
+			"  Favorites · 3 tracks",
 		},
 	}
 	for _, tt := range tests {
@@ -96,18 +191,207 @@ func TestPlaylistLabel(t *testing.T) {
 
 func TestFormatTrackRow(t *testing.T) {
 	// No duration: returns just "N. title".
-	row := formatTrackRow(3, "Song", 0)
+	row := formatTrackRow(3, "Song", 0, 80)
 	if row != "3. Song" {
 		t.Errorf("no-duration row = %q, want %q", row, "3. Song")
 	}
 
 	// With duration: ends with the time string.
-	row = formatTrackRow(3, "Song", 222)
+	row = formatTrackRow(3, "Song", 222, 80)
 	if !strings.HasSuffix(row, "3:42") {
 		t.Errorf("with-duration row %q does not end with %q", row, "3:42")
 	}
 	if !strings.HasPrefix(row, "3. Song") {
 		t.Errorf("with-duration row %q does not start with %q", row, "3. Song")
+	}
+}
+
+// window returns what the marquee shows for a name at a given tick, with the
+// "♫ " prefix stripped.
+func marqueeWindow(t *testing.T, m Model) string {
+	t.Helper()
+	return strings.TrimPrefix(ansi.Strip(m.renderTrackInfo()), "♫ ")
+}
+
+// TestRenderTrackInfoFitsWithoutScrolling checks that a name with room to
+// spare is drawn whole: the marquee only moves when it has to.
+func TestRenderTrackInfoFitsWithoutScrolling(t *testing.T) {
+	p := playlist.New()
+	p.Add(playlist.Track{Artist: "Bonobo", Title: "Kerala", Album: "Migration"})
+	name := "Bonobo - Kerala · Migration"
+
+	for _, tick := range []int{0, 1, 7, 40, 1000} {
+		m := Model{layout: frameLayout{panelWidth: 80}, playlist: p, titleOff: tick}
+		if got := marqueeWindow(t, m); got != name {
+			t.Fatalf("tick %d: renderTrackInfo() = %q, want the whole name %q", tick, got, name)
+		}
+	}
+}
+
+// TestRenderTrackInfoMarqueeLoops checks the three things a marquee has to get
+// right: it holds at the start, it advances a cell at a time, and it comes
+// back around instead of freezing after one pass.
+func TestRenderTrackInfoMarqueeLoops(t *testing.T) {
+	const panelWidth = 20
+	track := playlist.Track{Artist: "Long Artist", Title: "Long Title", Album: "Long Album"}
+	p := playlist.New()
+	p.Add(track)
+	name := track.DisplayName() + " · " + track.Album
+	width := panelWidth - 2
+	cycle := lipgloss.Width(name + marqueeGap)
+	window := func(tick int) string {
+		return marqueeWindow(t, Model{layout: frameLayout{panelWidth: panelWidth}, playlist: p, titleOff: tick})
+	}
+
+	start := window(0)
+	if want := ansi.Truncate(name, width, ""); start != want {
+		t.Fatalf("at rest = %q, want the head of the name %q", start, want)
+	}
+
+	// Held at the start for the whole hold window, then moving.
+	if got := window(marqueeHoldTicks - 1); got != start {
+		t.Fatalf("during hold = %q, want it still at %q", got, start)
+	}
+	if got := window(marqueeHoldTicks + 1); got == start {
+		t.Fatalf("after hold = %q, want the window to have advanced", got)
+	}
+
+	// A full cycle brings it back to the start rather than leaving it parked.
+	if got := window(cycle + marqueeHoldTicks); got != start {
+		t.Fatalf("after a full cycle = %q, want back at %q", got, start)
+	}
+
+	// Every window is exactly one row wide, at every point in the cycle.
+	for tick := range cycle + 2*marqueeHoldTicks {
+		if got := lipgloss.Width(window(tick)); got > width {
+			t.Fatalf("tick %d: window width = %d, want at most %d", tick, got, width)
+		}
+	}
+}
+
+// TestMarqueeMeasuresDisplayCells checks the bug that made a wide-glyph title
+// overflow its row: the window has to be measured in cells, not runes.
+func TestMarqueeMeasuresDisplayCells(t *testing.T) {
+	const width = 20
+	// Every glyph here is two cells wide, so a rune-counted window would come
+	// out twice as wide as the row.
+	name := strings.Repeat("音楽", 20)
+
+	for _, tick := range []int{0, marqueeHoldTicks, marqueeHoldTicks + 3, 500} {
+		got := scrollTrackName(name, width, tick)
+		if w := lipgloss.Width(got); w > width {
+			t.Fatalf("tick %d: window width = %d cells, want at most %d: %q", tick, w, width, got)
+		}
+	}
+}
+
+// TestRenderSimplifiedTrackInfoLeavesRoomForDuration checks that the
+// simplified row scrolls against its own budget: it shares the row with the
+// duration, so the marquee gets less width than the full view's.
+func TestRenderSimplifiedTrackInfoLeavesRoomForDuration(t *testing.T) {
+	p := playlist.New()
+	p.Add(playlist.Track{
+		Artist:       "An Artist With A Very Long Name",
+		Title:        "An Equally Long Title",
+		DurationSecs: 1,
+	})
+
+	for _, tick := range []int{0, marqueeHoldTicks + 2, 200} {
+		m := Model{layout: frameLayout{panelWidth: 30}, playlist: p, titleOff: tick}
+		row := ansi.Strip(m.renderSimplifiedTrackInfo())
+		if got := lipgloss.Width(row); got > m.layout.panelWidth {
+			t.Fatalf("tick %d: row width = %d, want at most %d: %q", tick, got, m.layout.panelWidth, row)
+		}
+		if !strings.HasSuffix(row, "0:01") {
+			t.Fatalf("tick %d: row %q lost its duration", tick, row)
+		}
+	}
+}
+
+func TestRenderTrackInfoShowsRatingWithinMarqueeBudget(t *testing.T) {
+	for _, rating := range []int{0, 4} {
+		p := playlist.New()
+		p.Add(playlist.Track{
+			Artist:       "An Artist With A Very Long Name",
+			Title:        "An Equally Long Title",
+			DurationSecs: 1,
+			UserRating:   rating,
+		})
+		m := Model{layout: frameLayout{panelWidth: 30}, playlist: p, titleOff: marqueeHoldTicks + 2}
+		for name, row := range map[string]string{
+			"full":       ansi.Strip(m.renderTrackInfo()),
+			"simplified": ansi.Strip(m.renderSimplifiedTrackInfo()),
+		} {
+			if got := lipgloss.Width(row); got > m.layout.panelWidth {
+				t.Fatalf("%s rating %d row width = %d, want at most %d: %q", name, rating, got, m.layout.panelWidth, row)
+			}
+			if rating > 0 && !strings.Contains(row, "★4") {
+				t.Fatalf("%s row %q lost the rating", name, row)
+			}
+			if rating == 0 && strings.Contains(row, "★") {
+				t.Fatalf("%s unrated row = %q", name, row)
+			}
+		}
+	}
+}
+
+// TestTitleScrollAdvancesWhilePlaying checks the tick gate: the marquee moves
+// only while playback is running, and no faster than its interval.
+func TestTitleScrollAdvancesWhilePlaying(t *testing.T) {
+	now := time.Now()
+
+	t.Run("advances on interval", func(t *testing.T) {
+		m := Model{player: &playbackFakeEngine{playing: true}}
+		m.advanceTitleScroll(now)
+		if m.titleOff != 1 {
+			t.Fatalf("titleOff = %d, want 1", m.titleOff)
+		}
+		m.advanceTitleScroll(now.Add(titleScrollInterval / 2))
+		if m.titleOff != 1 {
+			t.Fatalf("titleOff = %d, want it held inside the interval", m.titleOff)
+		}
+		m.advanceTitleScroll(now.Add(titleScrollInterval))
+		if m.titleOff != 2 {
+			t.Fatalf("titleOff = %d, want 2 after the interval", m.titleOff)
+		}
+	})
+
+	t.Run("keeps going past one pass", func(t *testing.T) {
+		m := Model{player: &playbackFakeEngine{playing: true}}
+		at := now
+		for range 500 {
+			at = at.Add(titleScrollInterval)
+			m.advanceTitleScroll(at)
+		}
+		if m.titleOff != 500 {
+			t.Fatalf("titleOff = %d, want 500: the marquee must not stop after one pass", m.titleOff)
+		}
+	})
+
+	t.Run("stays put when paused or stopped", func(t *testing.T) {
+		for name, engine := range map[string]*playbackFakeEngine{
+			"stopped": {},
+			"paused":  {playing: true, paused: true},
+		} {
+			m := Model{player: engine}
+			m.advanceTitleScroll(now)
+			if m.titleOff != 0 {
+				t.Fatalf("%s: titleOff = %d, want 0", name, m.titleOff)
+			}
+		}
+	})
+}
+
+// TestResetTitleScrollReturnsToStart checks that a new track starts its
+// marquee from the beginning.
+func TestResetTitleScrollReturnsToStart(t *testing.T) {
+	m := Model{titleOff: 42, titleLastScroll: time.Now()}
+	m.resetTitleScroll()
+	if m.titleOff != 0 {
+		t.Fatalf("titleOff = %d, want 0", m.titleOff)
+	}
+	if !m.titleLastScroll.IsZero() {
+		t.Fatalf("titleLastScroll = %v, want the zero time", m.titleLastScroll)
 	}
 }
 
@@ -231,8 +515,13 @@ func TestProviderKeyForShortcut(t *testing.T) {
 		"P": "plex",
 		"J": "jellyfin",
 		"Y": "yt",
+		"X": "mixcloud",
+		"K": "bandcamp",
+		"I": "ibroadcast",
 		"L": "local",
 		"R": "radio",
+		"O": "podcast",
+		"o": "",
 		"x": "",
 		"":  "",
 	}

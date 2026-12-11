@@ -1,24 +1,40 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	cli "github.com/urfave/cli/v3"
 
+	"github.com/charmbracelet/x/term"
+
 	"github.com/bjarneo/cliamp/applog"
 	"github.com/bjarneo/cliamp/cmd"
 	"github.com/bjarneo/cliamp/config"
+	"github.com/bjarneo/cliamp/external/bandcamp"
+	"github.com/bjarneo/cliamp/external/ibroadcast"
 	"github.com/bjarneo/cliamp/external/qobuz"
 	"github.com/bjarneo/cliamp/external/spotify"
+	"github.com/bjarneo/cliamp/external/tidal"
+	"github.com/bjarneo/cliamp/external/ytmusic"
 	"github.com/bjarneo/cliamp/ipc"
 	"github.com/bjarneo/cliamp/player"
+	"github.com/bjarneo/cliamp/playlist"
 	"github.com/bjarneo/cliamp/pluginmgr"
+	"github.com/bjarneo/cliamp/resolve"
 	"github.com/bjarneo/cliamp/theme"
 	"github.com/bjarneo/cliamp/ui"
 	"github.com/bjarneo/cliamp/upgrade"
@@ -26,33 +42,39 @@ import (
 
 func buildApp() *cli.Command {
 	rootFlags := []cli.Flag{
-		&cli.Float64Flag{Name: "vol", Usage: "startup volume in dB [-30, +6]"},
-		&cli.BoolFlag{Name: "shuffle", Usage: "shuffle playback"},
+		&cli.Float64Flag{Name: "vol", Usage: "startup volume in dB [volume_min, +6]"},
+		&cli.BoolWithInverseFlag{Name: "shuffle", Usage: "shuffle playback"},
 		&cli.StringFlag{Name: "repeat", Usage: "repeat mode: off, all, one"},
-		&cli.BoolFlag{Name: "mono", Usage: "mono output"},
-		&cli.BoolFlag{Name: "no-mono", Usage: "disable mono output"},
-		&cli.BoolFlag{Name: "auto-play", Usage: "start playback immediately"},
-		&cli.BoolFlag{Name: "compact", Usage: "compact mode (80 columns)"},
-		&cli.StringFlag{Name: "provider", Usage: "default provider: radio, navidrome, plex, jellyfin, emby, spotify, qobuz, soundcloud, netease, yt, youtube, ytmusic"},
+		&cli.BoolWithInverseFlag{Name: "mono", Usage: "mono output"},
+		&cli.BoolWithInverseFlag{Name: "auto-play", Usage: "start playback immediately"},
+		&cli.BoolWithInverseFlag{Name: "simplified", Usage: "simplified playback view (no visualizer or playlist)"},
+		&cli.BoolWithInverseFlag{Name: "help-bar", Usage: "show the key-binding hint bar (? still opens the full keymap)", Value: true},
+		&cli.BoolWithInverseFlag{Name: "expanded", Usage: "start with the playlist expanded (the Ctrl+X state)"},
+		&cli.StringFlag{Name: "provider", Usage: providerFlagUsage()},
 		&cli.StringFlag{Name: "start-theme", Usage: "UI theme name"},
 		&cli.StringFlag{Name: "visualizer", Usage: "visualizer mode"},
+		// Retired: cliamp ignores this flag, so that old scripts still start.
+		// Remove it in a later release.
+		&cli.BoolFlag{Name: "visualizer-60fps", Hidden: true},
 		&cli.StringFlag{Name: "eq-preset", Usage: "EQ preset name"},
 		&cli.IntFlag{Name: "sample-rate", Usage: "output sample rate in Hz (0=auto)", HideDefault: true},
-		&cli.IntFlag{Name: "buffer-ms", Usage: "speaker buffer in milliseconds (50-500)", HideDefault: true},
+		&cli.IntFlag{Name: "buffer-ms", Usage: "speaker buffer in milliseconds (50-5000)", HideDefault: true},
 		&cli.IntFlag{Name: "resample-quality", Usage: "resample quality factor (1-4)", HideDefault: true},
 		&cli.IntFlag{Name: "bit-depth", Usage: "PCM bit depth: 16 or 32", HideDefault: true},
 		&cli.StringFlag{Name: "audio-device", Usage: "audio output device (use 'list' to show)"},
 		&cli.StringFlag{Name: "playlist", Usage: "load a local TOML playlist by name and start playing"},
 		&cli.StringFlag{Name: "log-level", Usage: "log level: debug, info, warn, error"},
-		&cli.BoolFlag{Name: "low-power", Usage: "low-power mode: reduce CPU by lowering UI cadence and disabling visualization"},
+		&cli.BoolWithInverseFlag{Name: "expand-playlist", Usage: "expand YouTube and YouTube Music list= URLs to the full playlist", Value: true},
+		&cli.BoolWithInverseFlag{Name: "low-power", Usage: "low-power mode: reduce CPU by lowering UI cadence and disabling visualization"},
 		&cli.BoolFlag{Name: "daemon", Aliases: []string{"d"}, Usage: "run headless (no TUI), serving IPC for scripts/Waybar"},
 	}
 
 	return &cli.Command{
-		Name:    "cliamp",
-		Usage:   "retro terminal music player",
-		Version: version,
-		Flags:   rootFlags,
+		Name:                  "cliamp",
+		Usage:                 "retro terminal music player",
+		Version:               buildVersion(),
+		EnableShellCompletion: true,
+		Flags:                 rootFlags,
 		Action: func(ctx context.Context, c *cli.Command) error {
 			if strings.EqualFold(c.String("audio-device"), "list") {
 				return listAudioDevices()
@@ -68,9 +90,14 @@ func buildApp() *cli.Command {
 			pluginsCommand(),
 			playlistCommand(),
 			historyCommand(),
+			radioCommand(),
 			setupCommand(),
 			spotifyCommand(),
 			qobuzCommand(),
+			tidalCommand(),
+			ibroadcastCommand(),
+			bandcampCommand(),
+			ytmusicCommand(),
 			ipcSimpleCommand("play", "resume playback"),
 			ipcSimpleCommand("pause", "pause playback"),
 			ipcSimpleCommand("toggle", "play/pause toggle"),
@@ -91,6 +118,9 @@ func buildApp() *cli.Command {
 			speedCommand(),
 			eqCommand(),
 			deviceCommand(),
+			remoteCommand(),
+			openCommand(),
+			protocolCommand(),
 		},
 	}
 }
@@ -134,29 +164,31 @@ func overridesFromFlags(c *cli.Command) (config.Overrides, error) {
 		}
 	}
 	if c.IsSet("mono") {
-		v := true
-		ov.Mono = &v
-	}
-	if c.IsSet("no-mono") {
-		v := false
+		v := c.Bool("mono")
 		ov.Mono = &v
 	}
 	if c.IsSet("auto-play") {
-		v := true
+		v := c.Bool("auto-play")
 		ov.Play = &v
 	}
-	if c.IsSet("compact") {
-		v := true
-		ov.Compact = &v
+	if c.IsSet("simplified") {
+		v := c.Bool("simplified")
+		ov.Simplified = &v
+	}
+	if c.IsSet("help-bar") {
+		v := !c.Bool("help-bar")
+		ov.HideHelpBar = &v
+	}
+	if c.IsSet("expanded") {
+		v := c.Bool("expanded")
+		ov.Expanded = &v
 	}
 	if c.IsSet("provider") {
-		v := strings.ToLower(c.String("provider"))
-		switch v {
-		case "radio", "navidrome", "spotify", "qobuz", "plex", "jellyfin", "emby", "soundcloud", "netease", "yt", "youtube", "ytmusic":
-			ov.Provider = &v
-		default:
-			return ov, fmt.Errorf("--provider must be radio, navidrome, spotify, qobuz, plex, jellyfin, emby, soundcloud, netease, yt, youtube, or ytmusic (got %q)", v)
+		v, err := parseProviderKey(c.String("provider"))
+		if err != nil {
+			return ov, err
 		}
+		ov.Provider = &v
 	}
 	if c.IsSet("start-theme") {
 		v := c.String("start-theme")
@@ -205,15 +237,22 @@ func overridesFromFlags(c *cli.Command) (config.Overrides, error) {
 		v := c.Bool("low-power")
 		ov.LowPower = &v
 	}
+	if c.IsSet("expand-playlist") {
+		v := c.Bool("expand-playlist")
+		ov.ExpandPlaylist = &v
+	}
 	return ov, nil
 }
 
 func upgradeCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "upgrade",
-		Usage: "upgrade cliamp to the latest release",
+		Usage: "upgrade cliamp to the latest stable release",
+		Flags: []cli.Flag{
+			&cli.BoolFlag{Name: "prerelease", Usage: "upgrade to the newest release, prereleases included"},
+		},
 		Action: func(ctx context.Context, c *cli.Command) error {
-			return upgrade.Run(version)
+			return upgrade.Run(buildVersion(), c.Bool("prerelease"))
 		},
 	}
 }
@@ -234,11 +273,28 @@ func pluginsCommand() *cli.Command {
 				Name:      "install",
 				Usage:     "install a plugin",
 				ArgsUsage: "<source>",
+				Flags: []cli.Flag{
+					&cli.BoolFlag{Name: "yes", Aliases: []string{"y"}, Usage: "approve plugin trust without prompting"},
+				},
 				Action: func(ctx context.Context, c *cli.Command) error {
 					if c.Args().Len() == 0 {
 						return fmt.Errorf("usage: cliamp plugins install <source>")
 					}
-					return pluginmgr.Install(c.Args().First())
+					return pluginmgr.Install(c.Args().First(), c.Bool("yes"))
+				},
+			},
+			{
+				Name:      "trust",
+				Usage:     "approve the current contents of an installed plugin",
+				ArgsUsage: "<name>",
+				Flags: []cli.Flag{
+					&cli.BoolFlag{Name: "yes", Aliases: []string{"y"}, Usage: "approve plugin trust without prompting"},
+				},
+				Action: func(ctx context.Context, c *cli.Command) error {
+					if c.Args().Len() == 0 {
+						return fmt.Errorf("usage: cliamp plugins trust <name>")
+					}
+					return pluginmgr.Trust(c.Args().First(), c.Bool("yes"))
 				},
 			},
 			{
@@ -261,8 +317,7 @@ func pluginsCommand() *cli.Command {
 					if len(args) < 2 {
 						return fmt.Errorf("usage: cliamp plugins call <plugin> <command> [args...]")
 					}
-					resp, err := ipcSendLong(ipc.Request{
-						Cmd:  "plugin.call",
+					resp, err := ipcSendWithin("plugin.call", ipc.Request{
 						Name: args[0],
 						Sub:  args[1],
 						Args: args[2:],
@@ -280,7 +335,7 @@ func pluginsCommand() *cli.Command {
 				Name:  "commands",
 				Usage: "list plugin commands registered in the running cliamp",
 				Action: func(ctx context.Context, c *cli.Command) error {
-					resp, err := ipcSend(ipc.Request{Cmd: "plugin.commands"})
+					resp, err := ipcSend("plugin.commands", ipc.Request{})
 					if err != nil {
 						return err
 					}
@@ -298,72 +353,374 @@ func pluginsCommand() *cli.Command {
 	}
 }
 
-func setupCommand() *cli.Command {
+func protocolCommand() *cli.Command {
 	return &cli.Command{
-		Name:  "setup",
-		Usage: "interactive wizard to configure remote providers",
-		Description: "Walks through configuring Navidrome, Plex, Jellyfin, Spotify,\n" +
-			"Qobuz, NetEase, and YouTube Music. Validates connections and writes\n" +
-			"~/.config/cliamp/config.toml.",
-		Action: func(ctx context.Context, c *cli.Command) error {
-			return cmd.Setup()
-		},
-	}
-}
-
-func spotifyCommand() *cli.Command {
-	return &cli.Command{
-		Name:  "spotify",
-		Usage: "manage Spotify integration",
+		Name:  "protocol",
+		Usage: "register cliamp:// links with the desktop",
+		Description: "Makes cliamp the handler for cliamp:// links, so clicking one plays\n" +
+			"or queues its target. install.sh already registers the scheme; use\n" +
+			"these commands after a source build, to point the scheme at a\n" +
+			"different binary, or to remove the registration.",
 		Commands: []*cli.Command{
 			{
-				Name:  "reset",
-				Usage: "clear stored Spotify credentials and force re-authentication",
+				Name:  "register",
+				Usage: "make cliamp the handler for cliamp:// links",
 				Action: func(ctx context.Context, c *cli.Command) error {
-					path, err := spotify.CredsPath()
-					if err != nil {
-						return fmt.Errorf("locate credentials: %w", err)
-					}
-					removed, err := spotify.DeleteCreds()
-					if err != nil {
-						return fmt.Errorf("remove credentials: %w", err)
-					}
-					if !removed {
-						fmt.Println("No stored Spotify credentials to remove.")
-						return nil
-					}
-					fmt.Printf("Removed %s\n", path)
-					fmt.Println("Restart cliamp and select Spotify to sign in again.")
-					return nil
+					return cmd.ProtocolRegister(os.Stdout)
+				},
+			},
+			{
+				Name:  "unregister",
+				Usage: "remove the cliamp:// handler registration",
+				Action: func(ctx context.Context, c *cli.Command) error {
+					return cmd.ProtocolUnregister(os.Stdout)
+				},
+			},
+			{
+				Name:  "status",
+				Usage: "report whether cliamp:// is registered",
+				Action: func(ctx context.Context, c *cli.Command) error {
+					return cmd.ProtocolStatus(os.Stdout)
 				},
 			},
 		},
 	}
 }
 
-func qobuzCommand() *cli.Command {
+// radioCommand is an easter egg: the "who's listening" globe from
+// cliamp.stream, in the terminal. The website's stats card shows the command
+// as a prompt; it is left out of the help listing so that stays the only hint.
+func radioCommand() *cli.Command {
 	return &cli.Command{
-		Name:  "qobuz",
-		Usage: "manage Qobuz integration",
+		Name:   "radio",
+		Usage:  "who is listening to the cliamp radio channels",
+		Hidden: true,
+		Description: "Shows live listener statistics for the cliamp radio channels from\n" +
+			"radio.cliamp.stream: listeners now on the live streams and the channel\n" +
+			"playlists, by country and by channel, plus the all-time totals of the\n" +
+			"live streams. --globe draws them on a spinning globe, like the one on\n" +
+			"cliamp.stream.",
+		Flags: []cli.Flag{
+			&cli.BoolFlag{Name: "stats", Usage: "print live listener statistics"},
+			&cli.BoolFlag{Name: "globe", Usage: "show the statistics on an animated globe (implies --stats)"},
+			&cli.BoolFlag{Name: "json", Usage: "print the raw statistics document of the live streams (implies --stats)"},
+		},
+		Action: func(ctx context.Context, c *cli.Command) error {
+			switch {
+			case c.Bool("globe") && c.Bool("json"):
+				return fmt.Errorf("--globe and --json cannot be combined")
+			case c.Bool("globe"):
+				return cmd.RadioGlobe(ctx, c.Root().String("start-theme"))
+			case c.Bool("stats") || c.Bool("json"):
+				return cmd.RadioStats(ctx, os.Stdout, c.Bool("json"))
+			default:
+				return cli.ShowSubcommandHelp(c)
+			}
+		},
+	}
+}
+
+func setupCommand() *cli.Command {
+	return &cli.Command{
+		Name:      "setup",
+		Usage:     "interactive onboarding wizard for appearance, tools, and providers",
+		ArgsUsage: "[target]",
+		Description: "Configure appearance (live theme and visualizer preview), startup provider\n" +
+			"and folders, ffmpeg and yt-dlp readiness, and remote providers: Navidrome,\n" +
+			"Lyrion, Plex, Jellyfin, Emby, Audiobookshelf, Spotify, Qobuz, Tidal,\n" +
+			"iBroadcast, YouTube Music, Bandcamp, Yandex Music, SoundCloud, Mixcloud, NetEase, and\n" +
+			"Telegram. Validates supported connections and writes ~/.config/cliamp/config.toml.\n" +
+			"Pass an optional target (such as navidrome, spotify, appearance, startup,\n" +
+			"or tools) to open that screen directly.\n",
+
+		Action: func(ctx context.Context, c *cli.Command) error {
+			return cmd.SetupTarget(c.Args().First(), c.Root().String("start-theme"))
+		},
+	}
+}
+
+func spotifyCommand() *cli.Command {
+	c := providerCredsCommand("spotify", "Spotify", spotify.CredsPath, spotify.DeleteCreds)
+	c.Commands = append(c.Commands, spotifySoloistCommand())
+	return c
+}
+
+func spotifySoloistCommand() *cli.Command {
+	return &cli.Command{
+		Name:  "soloist",
+		Usage: "install, update, pair, and inspect Spotify Soloist",
+		Commands: []*cli.Command{
+			{
+				Name:    "install",
+				Aliases: []string{"update"},
+				Usage:   "download and install the official Spotify Soloist binary",
+				Flags: []cli.Flag{
+					&cli.BoolFlag{Name: "yes", Aliases: []string{"y"}, Usage: "install without prompting"},
+				},
+				Action: func(ctx context.Context, c *cli.Command) error {
+					return runSpotifySoloistInstall(ctx, c.Bool("yes"))
+				},
+			},
+			{
+				Name:  "pair",
+				Usage: "pair Spotify Soloist through Spotify Connect",
+				Flags: []cli.Flag{
+					&cli.BoolFlag{Name: "yes", Aliases: []string{"y"}, Usage: "install Soloist automatically if missing"},
+				},
+				Action: func(ctx context.Context, c *cli.Command) error {
+					return runSpotifySoloistPair(ctx, c.Bool("yes"))
+				},
+			},
+			{
+				Name:  "status",
+				Usage: "print sanitized Spotify Soloist diagnostics",
+				Action: func(ctx context.Context, c *cli.Command) error {
+					return runSpotifySoloistStatus(ctx)
+				},
+			},
+		},
+	}
+}
+
+func confirmPrompt(in io.Reader, out io.Writer, prompt string) bool {
+	fmt.Fprint(out, prompt)
+	line, err := bufio.NewReader(in).ReadString('\n')
+	if err != nil && len(line) == 0 {
+		fmt.Fprintln(out)
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "", "y", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func runSpotifySoloistInstall(ctx context.Context, assumeYes bool) error {
+	rawURL, err := spotify.SoloistDownloadURL()
+	if err != nil {
+		return err
+	}
+	destPath, err := spotify.SoloistManagedBinaryPath()
+	if err != nil {
+		return err
+	}
+	if !assumeYes {
+		if !isCharDevice(os.Stdin) {
+			return fmt.Errorf("non-interactive terminal: pass --yes to install Spotify Soloist")
+		}
+		fmt.Fprintf(os.Stderr, "Spotify Soloist binary will be downloaded from:\n  %s\n", rawURL)
+		fmt.Fprintf(os.Stderr, "Install destination:\n  %s\n", destPath)
+		fmt.Fprintf(os.Stderr, "By installing Soloist you accept the Spotify Terms of Use (%s).\n", spotify.SoloistTermsURL)
+		fmt.Fprintf(os.Stderr, "Builds expire 90 days after release; run 'cliamp spotify soloist update' to refresh.\n\n")
+		if !confirmPrompt(os.Stdin, os.Stderr, "Download and install Spotify Soloist now? [Y/n] ") {
+			fmt.Fprintln(os.Stderr, "Cancelled.")
+			return nil
+		}
+	}
+
+	fmt.Fprintln(os.Stderr, "Downloading Spotify Soloist...")
+	dlCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	installed, err := spotify.DownloadSoloist(dlCtx, nil)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Installed Spotify Soloist at %s\n", installed)
+	if info, vErr := spotify.CheckSoloistVersion(ctx, installed); vErr == nil && info.Raw != "" {
+		fmt.Printf("Version: %s\n", info.Raw)
+		if !info.ExpiresAt.IsZero() {
+			fmt.Printf("Expires: %s (%d days remaining)\n", info.ExpiresAt.Format("2006-01-02"), info.DaysLeft)
+		}
+	}
+	return nil
+}
+
+func runSpotifySoloistPair(ctx context.Context, assumeYes bool) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	opts := spotify.SoloistOptions{
+		APIKey:      cfg.Spotify.SoloistAPIKey,
+		BinaryPath:  cfg.Spotify.SoloistPath,
+		DeviceName:  cfg.Spotify.SoloistDevice,
+		Quality:     cfg.Spotify.SoloistQuality,
+		Capture:     cfg.Spotify.SoloistCapture,
+		AudioDevice: cfg.AudioDevice,
+	}
+	if key, _ := spotify.ResolveSoloistAPIKey(opts.APIKey); key == "" {
+		return fmt.Errorf("%w\nGenerate a key at %s and run 'cliamp setup spotify'", spotify.ErrSoloistNoAPIKey, spotify.SoloistDashboardURL)
+	}
+	if _, err := spotify.ResolveSoloistBinary(opts.BinaryPath); errors.Is(err, spotify.ErrSoloistNotInstalled) {
+		if assumeYes || isCharDevice(os.Stdin) {
+			if err := runSpotifySoloistInstall(ctx, assumeYes); err != nil {
+				return err
+			}
+		} else {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+
+	device := strings.TrimSpace(opts.DeviceName)
+	if device == "" {
+		device = spotify.SoloistDefaultDeviceName
+	}
+	fmt.Fprintf(os.Stderr, "Starting Spotify Soloist pairing for device %q...\n", device)
+	fmt.Fprintf(os.Stderr, "Open Spotify on your phone or computer on this network and select %q in the device picker.\n", device)
+	fmt.Fprintln(os.Stderr, "Press Ctrl+C to cancel.")
+
+	pairCtx, stop := signal.NotifyContext(ctx, os.Interrupt)
+	defer stop()
+	if err := spotify.PairSoloist(pairCtx, opts); err != nil {
+		return err
+	}
+	fmt.Println("Paired Spotify Soloist successfully.")
+	return nil
+}
+
+func runSpotifySoloistStatus(ctx context.Context) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	opts := spotify.SoloistOptions{
+		APIKey:      cfg.Spotify.SoloistAPIKey,
+		BinaryPath:  cfg.Spotify.SoloistPath,
+		DeviceName:  cfg.Spotify.SoloistDevice,
+		Quality:     cfg.Spotify.SoloistQuality,
+		Capture:     cfg.Spotify.SoloistCapture,
+		AudioDevice: cfg.AudioDevice,
+	}
+	st := spotify.SoloistStatus(ctx, opts)
+
+	backend := "librespot"
+	if cfg.Spotify.UsesSoloist() {
+		backend = "soloist"
+	}
+	fmt.Printf("Backend:  %s\n", backend)
+	fmt.Printf("Platform: supported=%v\n", st.SupportedPlatform)
+	if st.BinaryPath != "" {
+		fmt.Printf("Binary:   %s\n", st.BinaryPath)
+		if st.BuildInfo.Raw != "" {
+			fmt.Printf("Version:  %s\n", st.BuildInfo.Raw)
+		}
+		if st.BuildInfo.Expired {
+			fmt.Println("Lifetime: EXPIRED (run 'cliamp spotify soloist update')")
+		} else if !st.BuildInfo.ExpiresAt.IsZero() {
+			fmt.Printf("Lifetime: expires %s (%d days remaining)\n", st.BuildInfo.ExpiresAt.Format("2006-01-02"), st.BuildInfo.DaysLeft)
+		}
+	} else {
+		fmt.Printf("Binary:   not installed (%v)\n", st.BinaryErr)
+	}
+	switch st.APIKeySource {
+	case "config":
+		fmt.Println("API key:  configured in config.toml")
+	case "SOLOIST_API_KEY":
+		fmt.Println("API key:  from SOLOIST_API_KEY environment variable")
+	default:
+		fmt.Println("API key:  missing")
+	}
+	if st.Paired {
+		fmt.Printf("Pairing:  paired (%s)\n", st.DataDir)
+	} else {
+		fmt.Printf("Pairing:  not paired (%s)\n", st.DataDir)
+	}
+	fmt.Printf("Device:   %s\n", st.DeviceName)
+	fmt.Printf("Quality:  %s\n", st.Quality)
+	if st.AudioMode == "pipewire-capture" {
+		fmt.Println("Audio:    PipeWire PCM capture (EQ and visualizer active)")
+	} else {
+		fmt.Println("Audio:    direct OS output")
+	}
+	return nil
+}
+
+func qobuzCommand() *cli.Command {
+	return providerCredsCommand("qobuz", "Qobuz", qobuz.CredsPath, qobuz.DeleteCreds)
+}
+
+func ibroadcastCommand() *cli.Command {
+	return providerCredsCommand("ibroadcast", "iBroadcast", ibroadcast.CredsPath, ibroadcast.DeleteCreds)
+}
+
+func tidalCommand() *cli.Command {
+	cmd := providerCredsCommand("tidal", "Tidal", tidal.CredsPath, tidal.DeleteCreds)
+	cmd.Commands = append(cmd.Commands, &cli.Command{
+		Name:      "probe",
+		Usage:     "print sanitized playback diagnostics for each quality tier (no tokens or signed URLs)",
+		ArgsUsage: "[search query]",
+		Action: func(ctx context.Context, c *cli.Command) error {
+			query := strings.Join(c.Args().Slice(), " ")
+			if query == "" {
+				query = "Random Access Memories Get Lucky"
+			}
+			cfg, err := config.Load()
+			if err != nil {
+				return fmt.Errorf("config: %w", err)
+			}
+			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			defer cancel()
+			return tidal.Probe(probeCtx, os.Stdout, query, cfg.Tidal.ClientID, cfg.Tidal.ClientSecret)
+		},
+	})
+	return cmd
+}
+
+func bandcampCommand() *cli.Command {
+	return &cli.Command{
+		Name:  "bandcamp",
+		Usage: "manage Bandcamp integration",
+		Commands: []*cli.Command{
+			{
+				Name:  "probe",
+				Usage: "print sanitized Subsonic API diagnostics (no tokens or signed URLs)",
+				Action: func(ctx context.Context, c *cli.Command) error {
+					cfg, err := config.Load()
+					if err != nil {
+						return fmt.Errorf("config: %w", err)
+					}
+					probeCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+					defer cancel()
+					return bandcamp.Probe(probeCtx, os.Stdout, cfg.Bandcamp)
+				},
+			},
+		},
+	}
+}
+
+func ytmusicCommand() *cli.Command {
+	return providerCredsCommand("ytmusic", "YouTube Music", ytmusic.CredsPath, ytmusic.DeleteCreds)
+}
+
+// providerCredsCommand builds the `cliamp <provider> reset` subcommand shared
+// by providers that cache OAuth credentials on disk.
+func providerCredsCommand(key, display string, credsPath func() (string, error), deleteCreds func() (bool, error)) *cli.Command {
+	return &cli.Command{
+		Name:  key,
+		Usage: "manage " + display + " integration",
 		Commands: []*cli.Command{
 			{
 				Name:  "reset",
-				Usage: "clear stored Qobuz credentials and force re-authentication",
+				Usage: "clear stored " + display + " credentials and force re-authentication",
 				Action: func(ctx context.Context, c *cli.Command) error {
-					path, err := qobuz.CredsPath()
+					path, err := credsPath()
 					if err != nil {
 						return fmt.Errorf("locate credentials: %w", err)
 					}
-					removed, err := qobuz.DeleteCreds()
+					removed, err := deleteCreds()
 					if err != nil {
 						return fmt.Errorf("remove credentials: %w", err)
 					}
 					if !removed {
-						fmt.Println("No stored Qobuz credentials to remove.")
+						fmt.Printf("No stored %s credentials to remove.\n", display)
 						return nil
 					}
 					fmt.Printf("Removed %s\n", path)
-					fmt.Println("Restart cliamp and select Qobuz to sign in again.")
+					fmt.Printf("Restart cliamp and select %s to sign in again.\n", display)
 					return nil
 				},
 			},
@@ -385,10 +742,11 @@ func playlistCommand() *cli.Command {
 			},
 			{
 				Name:      "create",
-				Usage:     "create a new playlist, optionally from files/directories",
+				Usage:     "create a new playlist, optionally from files/directories or directory sources",
 				ArgsUsage: "\"Name\" [file|dir ...]",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "ssh", Usage: "SSH host for remote directory walking"},
+					&cli.StringSliceFlag{Name: "dir", Usage: "reference a directory as a [[dir]] source (repeatable)"},
 				},
 				Action: func(ctx context.Context, c *cli.Command) error {
 					if c.Args().Len() == 0 {
@@ -396,7 +754,7 @@ func playlistCommand() *cli.Command {
 					}
 					name := c.Args().First()
 					paths := c.Args().Slice()[1:]
-					return cmd.PlaylistCreate(name, paths, c.String("ssh"))
+					return cmd.PlaylistCreate(name, paths, c.String("ssh"), c.StringSlice("dir"))
 				},
 			},
 			{
@@ -413,13 +771,29 @@ func playlistCommand() *cli.Command {
 			},
 			{
 				Name:      "add",
-				Usage:     "append tracks to an existing playlist",
-				ArgsUsage: "\"Name\" <file|dir> [...]",
+				Usage:     "append tracks or directory sources to an existing playlist",
+				ArgsUsage: "\"Name\" [file|dir ...]",
+				Flags: []cli.Flag{
+					&cli.StringSliceFlag{Name: "dir", Usage: "add a directory as a [[dir]] source (repeatable)"},
+				},
 				Action: func(ctx context.Context, c *cli.Command) error {
-					if c.Args().Len() < 2 {
-						return fmt.Errorf("usage: cliamp playlist add \"Name\" file1 [file2 ...]")
+					if c.Args().Len() == 0 {
+						return fmt.Errorf("usage: cliamp playlist add \"Name\" file1 [file2 ...] [--dir dir]")
 					}
-					return cmd.PlaylistAdd(c.Args().First(), c.Args().Slice()[1:])
+					name := c.Args().First()
+					paths := c.Args().Slice()[1:]
+					return cmd.PlaylistAdd(name, paths, c.StringSlice("dir"))
+				},
+			},
+			{
+				Name:      "dirs",
+				Usage:     "list directory sources referenced by a playlist",
+				ArgsUsage: "\"Name\"",
+				Action: func(ctx context.Context, c *cli.Command) error {
+					if c.Args().Len() == 0 {
+						return fmt.Errorf("usage: cliamp playlist dirs \"Name\"")
+					}
+					return cmd.PlaylistDirs(c.Args().First())
 				},
 			},
 			{
@@ -531,35 +905,40 @@ func playlistCommand() *cli.Command {
 				},
 			},
 			{
-				Name:      "bookmark",
-				Usage:     "toggle bookmark on a track by index",
+				Name:      "favorite",
+				Aliases:   []string{"bookmark"},
+				Usage:     "toggle the favorite of a track by index",
 				ArgsUsage: "\"Name\"",
 				Flags: []cli.Flag{
 					&cli.IntFlag{Name: "index", Usage: "track index (1-based)", Required: true},
 				},
 				Action: func(ctx context.Context, c *cli.Command) error {
 					if c.Args().Len() == 0 {
-						return fmt.Errorf("usage: cliamp playlist bookmark \"Name\" --index N")
+						return fmt.Errorf("usage: cliamp playlist favorite \"Name\" --index N")
 					}
-					return cmd.PlaylistBookmark(c.Args().First(), int(c.Int("index")))
+					return cmd.PlaylistFavorite(c.Args().First(), int(c.Int("index")))
 				},
 			},
 			{
-				Name:  "bookmarks",
-				Usage: "list all bookmarked tracks across playlists",
+				Name:    "favorites",
+				Aliases: []string{"bookmarks"},
+				Usage:   "list all favorite tracks",
 				Action: func(ctx context.Context, c *cli.Command) error {
-					return cmd.PlaylistBookmarks()
+					return cmd.PlaylistFavorites()
 				},
 			},
 			{
 				Name:      "enrich",
 				Usage:     "probe duration and album metadata for SSH tracks",
 				ArgsUsage: "\"Name\"",
+				Flags: []cli.Flag{
+					&cli.StringFlag{Name: "source", Usage: "source: metadata, path", Value: "path"},
+				},
 				Action: func(ctx context.Context, c *cli.Command) error {
 					if c.Args().Len() == 0 {
-						return fmt.Errorf("usage: cliamp playlist enrich \"Name\"")
+						return fmt.Errorf("usage: cliamp playlist enrich \"Name\" --source metadata")
 					}
-					return cmd.PlaylistEnrich(c.Args().First())
+					return cmd.PlaylistEnrich(c.Args().First(), c.String("source"))
 				},
 			},
 		},
@@ -570,7 +949,7 @@ func historyCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "history",
 		Usage: "show recently played tracks",
-		Description: "Lists tracks that have been played past the scrobble threshold.\n" +
+		Description: "Lists recently played tracks. A track is recorded when it starts to play.\n" +
 			"Browse the same data inside the TUI under Local Playlists →\n" +
 			"\"Recently Played\".",
 		Flags: []cli.Flag{
@@ -598,7 +977,7 @@ func ipcSimpleCommand(name, usage string) *cli.Command {
 		Name:  name,
 		Usage: usage,
 		Action: func(ctx context.Context, c *cli.Command) error {
-			_, err := ipcSend(ipc.Request{Cmd: name})
+			_, err := ipcSend(name, ipc.Request{})
 			return err
 		},
 	}
@@ -612,14 +991,15 @@ func statusCommand() *cli.Command {
 			&cli.BoolFlag{Name: "json", Usage: "machine-readable JSON output"},
 		},
 		Action: func(ctx context.Context, c *cli.Command) error {
-			resp, err := ipcSend(ipc.Request{Cmd: "status"})
+			snapshot, err := ipcState()
 			if err != nil {
 				return err
 			}
+			resp := stateResult(snapshot)
 			if c.Bool("json") {
 				enc := json.NewEncoder(os.Stdout)
 				enc.SetIndent("", "  ")
-				return enc.Encode(resp)
+				return enc.Encode(newStatusJSON(resp))
 			}
 			state := resp.State
 			if state == "" {
@@ -667,17 +1047,21 @@ func statusCommand() *cli.Command {
 func volumeCommand() *cli.Command {
 	return &cli.Command{
 		Name:      "volume",
-		Usage:     "adjust volume in dB",
+		Usage:     "set the volume to an absolute level in dB",
 		ArgsUsage: "<dB>",
+		Description: "Sets the volume to <dB>. A sign does not make the value relative:\n" +
+			"cliamp volume -3 sets the volume to -3 dB. cliamp clamps the value to\n" +
+			"the range volume_min to +6 dB. To step the volume, run\n" +
+			"cliamp remote call volume.adjust --params '{\"value\":3}'.",
 		Action: func(ctx context.Context, c *cli.Command) error {
 			if c.Args().Len() == 0 {
 				return fmt.Errorf("usage: cliamp volume <dB>")
 			}
 			db, err := strconv.ParseFloat(c.Args().First(), 64)
-			if err != nil {
+			if err != nil || math.IsNaN(db) || math.IsInf(db, 0) {
 				return fmt.Errorf("invalid volume value %q", c.Args().First())
 			}
-			_, err = ipcSend(ipc.Request{Cmd: "volume", Value: db})
+			_, err = ipcSend("volume", ipc.Request{Value: db})
 			return err
 		},
 	}
@@ -686,17 +1070,17 @@ func volumeCommand() *cli.Command {
 func seekCommand() *cli.Command {
 	return &cli.Command{
 		Name:      "seek",
-		Usage:     "seek to position in seconds",
+		Usage:     "seek by a relative offset in seconds",
 		ArgsUsage: "<seconds>",
 		Action: func(ctx context.Context, c *cli.Command) error {
 			if c.Args().Len() == 0 {
 				return fmt.Errorf("usage: cliamp seek <seconds>")
 			}
 			secs, err := strconv.ParseFloat(c.Args().First(), 64)
-			if err != nil {
+			if err != nil || math.IsNaN(secs) || math.IsInf(secs, 0) {
 				return fmt.Errorf("invalid seek value %q", c.Args().First())
 			}
-			_, err = ipcSend(ipc.Request{Cmd: "seek", Value: secs})
+			_, err = ipcSend("seek", ipc.Request{Value: secs})
 			return err
 		},
 	}
@@ -711,7 +1095,7 @@ func loadCommand() *cli.Command {
 			if c.Args().Len() == 0 {
 				return fmt.Errorf("usage: cliamp load \"Playlist Name\"")
 			}
-			_, err := ipcSend(ipc.Request{Cmd: "load", Playlist: c.Args().First()})
+			_, err := ipcSendWithin("load", ipc.Request{Playlist: c.Args().First()}, ipcLoadWait)
 			return err
 		},
 	}
@@ -722,17 +1106,35 @@ func queueCommand() *cli.Command {
 		Name:      "queue",
 		Usage:     "queue a track for playback",
 		ArgsUsage: "</path/to/file.mp3>",
-		Flags: []cli.Flag{
-			&cli.BoolFlag{Name: "next", Usage: "queue as the next track to play"},
-		},
 		Action: func(ctx context.Context, c *cli.Command) error {
 			if c.Args().Len() == 0 {
 				return fmt.Errorf("usage: cliamp queue /path/to/file.mp3")
 			}
-			_, err := ipcSend(ipc.Request{Cmd: "queue", Path: c.Args().First(), Next: c.Bool("next")})
+			path, err := queuePath(c.Args().First())
+			if err != nil {
+				return err
+			}
+			_, err = ipcSend("queue", ipc.Request{Path: path})
 			return err
 		},
 	}
+}
+
+// queuePath returns the path that cliamp queue sends for arg. A local file
+// gets an absolute path, because the running cliamp has its own working
+// directory. A URL or another URI, such as spotify:track:..., goes as it is.
+// A missing file or a directory is an error.
+func queuePath(arg string) (string, error) {
+	info, err := os.Stat(arg)
+	switch {
+	case err == nil && info.IsDir():
+		return "", fmt.Errorf("queue: %s is a directory", arg)
+	case err == nil:
+		return filepath.Abs(arg)
+	case playlist.IsURL(arg) || resolve.URIScheme(arg) != "":
+		return arg, nil
+	}
+	return "", fmt.Errorf("queue: %w", err)
 }
 
 func themeCommand() *cli.Command {
@@ -745,13 +1147,21 @@ func themeCommand() *cli.Command {
 				return fmt.Errorf("usage: cliamp theme <name|list>")
 			}
 			if strings.EqualFold(c.Args().First(), "list") {
-				themes := theme.LoadAll()
+				// The list is read here, so it works when cliamp is not
+				// running. It starts with the terminal colors, as the IPC
+				// theme list does. No log file is open yet, so the skipped
+				// theme files go to stderr.
+				themes, errs := theme.LoadAllWithErrors()
+				for _, err := range errs {
+					fmt.Fprintln(os.Stderr, err)
+				}
+				fmt.Printf("  %s\n", theme.DefaultName)
 				for _, t := range themes {
 					fmt.Printf("  %s\n", t.Name)
 				}
 				return nil
 			}
-			_, err := ipcSend(ipc.Request{Cmd: "theme", Name: c.Args().First()})
+			_, err := ipcSend("theme", ipc.Request{Name: c.Args().First()})
 			if err != nil {
 				return err
 			}
@@ -776,9 +1186,31 @@ func visStreamCommand() *cli.Command {
 			if fps > 60 {
 				fps = 60
 			}
-			return ipc.StreamBands(ctx, ipc.DefaultSocketPath(), time.Second/time.Duration(fps), os.Stdout)
+			return userIPCError(ipc.StreamBands(ctx, ipc.DefaultSocketPath(), time.Second/time.Duration(fps), os.Stdout))
 		},
 	}
+}
+
+// visModes returns the modes that cliamp vis list prints and the row of the
+// active mode, or -1. A running cliamp lists its Lua visualizers too and
+// gives the active row, because a Lua mode can have the name of a built-in
+// mode. A cliamp that gives no row marks the first row with the active
+// name. With no running cliamp, or in headless mode, it lists the built-in
+// modes.
+func visModes() (names []string, active int, running bool) {
+	names = ui.VisModeNames()
+	snapshot, err := ipcState()
+	if err != nil {
+		return names, -1, false
+	}
+	if resp, err := ipcSend("vis", ipc.Request{Name: "list"}); err == nil && len(resp.Items) > 0 {
+		names = resp.Items
+		if resp.Visualizer != "" && resp.Index >= 0 && resp.Index < len(names) {
+			return names, resp.Index, true
+		}
+	}
+	active = slices.IndexFunc(names, func(name string) bool { return strings.EqualFold(name, snapshot.Visualizer) })
+	return names, active, true
 }
 
 func visCommand() *cli.Command {
@@ -791,23 +1223,20 @@ func visCommand() *cli.Command {
 				return fmt.Errorf("usage: cliamp vis <name|next|list>")
 			}
 			if strings.EqualFold(c.Args().First(), "list") {
-				var active string
-				sockPath := ipc.DefaultSocketPath()
-				if resp, err := ipc.Send(sockPath, ipc.Request{Cmd: "status"}); err == nil {
-					active = resp.Visualizer
-				} else {
+				names, active, running := visModes()
+				if !running {
 					fmt.Fprintln(os.Stderr, "(cliamp not running — active marker unavailable)")
 				}
-				for _, name := range ui.VisModeNames() {
+				for i, name := range names {
 					marker := "  "
-					if strings.EqualFold(name, active) {
+					if i == active {
 						marker = "* "
 					}
 					fmt.Printf("%s%s\n", marker, name)
 				}
 				return nil
 			}
-			resp, err := ipcSend(ipc.Request{Cmd: "vis", Name: c.Args().First()})
+			resp, err := ipcSend("vis", ipc.Request{Name: c.Args().First()})
 			if err != nil {
 				return err
 			}
@@ -818,27 +1247,7 @@ func visCommand() *cli.Command {
 }
 
 func shuffleCommand() *cli.Command {
-	return &cli.Command{
-		Name:      "shuffle",
-		Usage:     "toggle or set shuffle mode",
-		ArgsUsage: "[on|off|toggle]",
-		Action: func(ctx context.Context, c *cli.Command) error {
-			name := "toggle"
-			if c.Args().Len() > 0 {
-				name = strings.ToLower(c.Args().First())
-			}
-			resp, err := ipcSend(ipc.Request{Cmd: "shuffle", Name: name})
-			if err != nil {
-				return err
-			}
-			if resp.Shuffle != nil && *resp.Shuffle {
-				fmt.Println("Shuffle: on")
-			} else {
-				fmt.Println("Shuffle: off")
-			}
-			return nil
-		},
-	}
+	return switchCommand("shuffle", "toggle or set shuffle mode", "Shuffle", func(r ipc.Response) *bool { return r.Shuffle })
 }
 
 func repeatCommand() *cli.Command {
@@ -851,7 +1260,7 @@ func repeatCommand() *cli.Command {
 			if c.Args().Len() > 0 {
 				name = strings.ToLower(c.Args().First())
 			}
-			resp, err := ipcSend(ipc.Request{Cmd: "repeat", Name: name})
+			resp, err := ipcSend("repeat", ipc.Request{Name: name})
 			if err != nil {
 				return err
 			}
@@ -862,23 +1271,29 @@ func repeatCommand() *cli.Command {
 }
 
 func monoCommand() *cli.Command {
+	return switchCommand("mono", "toggle or set mono output", "Mono", func(r ipc.Response) *bool { return r.Mono })
+}
+
+// switchCommand builds a command that toggles an on and off setting, or sets
+// it to on or off. It prints the new state from the result.
+func switchCommand(name, usage, label string, state func(ipc.Response) *bool) *cli.Command {
 	return &cli.Command{
-		Name:      "mono",
-		Usage:     "toggle or set mono output",
+		Name:      name,
+		Usage:     usage,
 		ArgsUsage: "[on|off|toggle]",
 		Action: func(ctx context.Context, c *cli.Command) error {
-			name := "toggle"
+			value := "toggle"
 			if c.Args().Len() > 0 {
-				name = strings.ToLower(c.Args().First())
+				value = strings.ToLower(c.Args().First())
 			}
-			resp, err := ipcSend(ipc.Request{Cmd: "mono", Name: name})
+			resp, err := ipcSend(name, ipc.Request{Name: value})
 			if err != nil {
 				return err
 			}
-			if resp.Mono != nil && *resp.Mono {
-				fmt.Println("Mono: on")
+			if on := state(resp); on != nil && *on {
+				fmt.Printf("%s: on\n", label)
 			} else {
-				fmt.Println("Mono: off")
+				fmt.Printf("%s: off\n", label)
 			}
 			return nil
 		},
@@ -895,10 +1310,10 @@ func speedCommand() *cli.Command {
 				return fmt.Errorf("usage: cliamp speed <ratio>  (e.g. 1.0, 1.5, 0.75)")
 			}
 			ratio, err := strconv.ParseFloat(c.Args().First(), 64)
-			if err != nil {
+			if err != nil || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
 				return fmt.Errorf("invalid speed %q", c.Args().First())
 			}
-			resp, err := ipcSend(ipc.Request{Cmd: "speed", Value: ratio})
+			resp, err := ipcSend("speed", ipc.Request{Value: ratio})
 			if err != nil {
 				return err
 			}
@@ -917,17 +1332,20 @@ func eqCommand() *cli.Command {
 			&cli.IntFlag{Name: "band", Usage: "EQ band index (0-9)", Value: -1, HideDefault: true},
 		},
 		Action: func(ctx context.Context, c *cli.Command) error {
-			band := int(c.Int("band"))
-			if band >= 0 {
+			if c.IsSet("band") {
+				band := int(c.Int("band"))
+				if band < 0 {
+					return fmt.Errorf("invalid band index %d (must be 0-9)", band)
+				}
 				// Set a specific band.
 				if c.Args().Len() == 0 {
 					return fmt.Errorf("usage: cliamp eq --band N <dB>")
 				}
 				db, err := strconv.ParseFloat(c.Args().First(), 64)
-				if err != nil {
+				if err != nil || math.IsNaN(db) || math.IsInf(db, 0) {
 					return fmt.Errorf("invalid dB value %q", c.Args().First())
 				}
-				resp, err := ipcSend(ipc.Request{Cmd: "eq", Band: band, Value: db})
+				resp, err := ipcSend("eq", ipc.Request{Band: band, Value: db})
 				if err != nil {
 					return err
 				}
@@ -938,7 +1356,7 @@ func eqCommand() *cli.Command {
 			if c.Args().Len() == 0 {
 				return fmt.Errorf("usage: cliamp eq <preset>  (e.g. Flat, Rock, Pop, Jazz)")
 			}
-			resp, err := ipcSend(ipc.Request{Cmd: "eq", Name: c.Args().First()})
+			resp, err := ipcSend("eq", ipc.Request{Name: c.Args().First()})
 			if err != nil {
 				return err
 			}
@@ -958,14 +1376,14 @@ func deviceCommand() *cli.Command {
 				return fmt.Errorf("usage: cliamp device <name|list>")
 			}
 			if strings.EqualFold(c.Args().First(), "list") {
-				resp, err := ipcSend(ipc.Request{Cmd: "device", Name: "list"})
+				resp, err := ipcSend("device", ipc.Request{Name: "list"})
 				if err != nil {
 					return err
 				}
 				fmt.Println(resp.Device)
 				return nil
 			}
-			resp, err := ipcSend(ipc.Request{Cmd: "device", Name: c.Args().First()})
+			resp, err := ipcSend("device", ipc.Request{Name: c.Args().First()})
 			if err != nil {
 				return err
 			}
@@ -973,4 +1391,224 @@ func deviceCommand() *cli.Command {
 			return nil
 		},
 	}
+}
+
+func remoteCommand() *cli.Command {
+	return &cli.Command{
+		Name:  "remote",
+		Usage: "use the version 2 IPC API",
+		Commands: []*cli.Command{
+			{
+				Name:  "state",
+				Usage: "print the complete runtime snapshot as JSON",
+				Action: func(ctx context.Context, c *cli.Command) error {
+					response, err := sendV2(ipc.V2Request{Method: "state.get"})
+					if err != nil {
+						return err
+					}
+					return printV2Response(response)
+				},
+			},
+			{
+				Name:  "capabilities",
+				Usage: "print available v2 operations as JSON",
+				Action: func(ctx context.Context, c *cli.Command) error {
+					response, err := sendV2(ipc.V2Request{Method: "capabilities"})
+					if err != nil {
+						return err
+					}
+					return printV2Response(response)
+				},
+			},
+			{
+				Name:      "call",
+				Usage:     "submit a v2 operation",
+				ArgsUsage: "<operation>",
+				Flags: []cli.Flag{
+					&cli.StringFlag{Name: "params", Usage: "JSON object passed as operation parameters", Value: "{}"},
+					&cli.StringFlag{Name: "params-file", Usage: "read JSON parameters from a file, or - for stdin"},
+					&cli.BoolFlag{Name: "params-stdin", Usage: "read JSON parameters from stdin"},
+					&cli.BoolFlag{Name: "wait", Usage: "wait for a submitted job to finish"},
+				},
+				Action: func(ctx context.Context, c *cli.Command) error {
+					if c.Args().Len() == 0 {
+						return fmt.Errorf("usage: cliamp remote call <operation> [--params '{}' | --params-file <path> | --params-stdin]")
+					}
+					params, err := readRemoteCallParams(c)
+					if err != nil {
+						return err
+					}
+					response, err := sendV2(ipc.V2Request{
+						Method:    "operation.submit",
+						Operation: c.Args().First(),
+						Params:    params,
+					})
+					if err != nil {
+						return err
+					}
+					if err := v2ResponseError(response); err != nil {
+						return err
+					}
+					if c.Bool("wait") && response.Job != nil {
+						response, err = waitForV2Job(ctx, response.Job.ID)
+						if err != nil {
+							return err
+						}
+					}
+					return printV2Response(response)
+				},
+			},
+			{
+				Name:      "job",
+				Usage:     "print a v2 job",
+				ArgsUsage: "<job-id>",
+				Action: func(ctx context.Context, c *cli.Command) error {
+					if c.Args().Len() == 0 {
+						return fmt.Errorf("usage: cliamp remote job <job-id>")
+					}
+					response, err := sendV2(ipc.V2Request{Method: "job.get", JobID: c.Args().First()})
+					if err != nil {
+						return err
+					}
+					return printV2Response(response)
+				},
+			},
+			{
+				Name:      "cancel",
+				Usage:     "cancel a v2 job",
+				ArgsUsage: "<job-id>",
+				Action: func(ctx context.Context, c *cli.Command) error {
+					if c.Args().Len() == 0 {
+						return fmt.Errorf("usage: cliamp remote cancel <job-id>")
+					}
+					response, err := sendV2(ipc.V2Request{Method: "job.cancel", JobID: c.Args().First()})
+					if err != nil {
+						return err
+					}
+					return printV2Response(response)
+				},
+			},
+			{
+				Name:      "events",
+				Usage:     "stream v2 runtime events as NDJSON",
+				ArgsUsage: "<topic> [topic...]",
+				Action: func(ctx context.Context, c *cli.Command) error {
+					if c.Args().Len() == 0 {
+						return fmt.Errorf("usage: cliamp remote events runtime.state [runtime.job]")
+					}
+					stream, err := ipc.SubscribeV2(ipc.DefaultSocketPath(), json.RawMessage(cliRequestID), c.Args().Slice())
+					if err != nil {
+						return userIPCError(err)
+					}
+					defer stream.Close()
+					encoder := json.NewEncoder(os.Stdout)
+					for {
+						select {
+						case <-ctx.Done():
+							return nil
+						default:
+						}
+						event, err := stream.Next()
+						if err != nil {
+							return err
+						}
+						if err := encoder.Encode(event); err != nil {
+							return err
+						}
+					}
+				},
+			},
+		},
+	}
+}
+
+// maxRemoteParamsSize limits the byte size of parameters passed via file or stdin to 1 MiB.
+const maxRemoteParamsSize = 1 << 20
+
+var remoteStdin io.Reader = os.Stdin
+
+func readRemoteCallParams(c *cli.Command) (json.RawMessage, error) {
+	return readRemoteCallParamsFrom(c, remoteStdin)
+}
+
+func readRemoteCallParamsFrom(c *cli.Command, stdin io.Reader) (json.RawMessage, error) {
+	hasParams := c.IsSet("params")
+	hasFile := c.IsSet("params-file")
+	hasStdin := c.Bool("params-stdin")
+
+	count := 0
+	if hasParams {
+		count++
+	}
+	if hasFile {
+		count++
+	}
+	if hasStdin {
+		count++
+	}
+	if count > 1 {
+		return nil, errors.New("--params, --params-file, and --params-stdin are mutually exclusive")
+	}
+
+	var data []byte
+	if hasStdin || (hasFile && c.String("params-file") == "-") {
+		if f, ok := stdin.(*os.File); ok && term.IsTerminal(f.Fd()) {
+			return nil, errors.New("cannot read parameters from terminal stdin; pipe data or use --params")
+		}
+		var err error
+		data, err = io.ReadAll(io.LimitReader(stdin, maxRemoteParamsSize+1))
+		if err != nil {
+			return nil, fmt.Errorf("reading parameters from stdin: %w", err)
+		}
+		if len(data) > maxRemoteParamsSize {
+			return nil, fmt.Errorf("parameters exceed maximum allowed size of %d bytes", maxRemoteParamsSize)
+		}
+		if len(bytes.TrimSpace(data)) == 0 {
+			return nil, errors.New("parameters input is empty")
+		}
+	} else if hasFile {
+		filePath := strings.TrimSpace(c.String("params-file"))
+		if filePath == "" {
+			return nil, errors.New("--params-file requires a path, or - for stdin")
+		}
+		f, err := os.Open(filePath)
+		if err != nil {
+			return nil, fmt.Errorf("opening parameters file: %w", err)
+		}
+		defer f.Close()
+
+		data, err = io.ReadAll(io.LimitReader(f, maxRemoteParamsSize+1))
+		if err != nil {
+			return nil, fmt.Errorf("reading parameters file: %w", err)
+		}
+		if len(data) > maxRemoteParamsSize {
+			return nil, fmt.Errorf("parameters exceed maximum allowed size of %d bytes", maxRemoteParamsSize)
+		}
+		if len(bytes.TrimSpace(data)) == 0 {
+			return nil, errors.New("parameters file is empty")
+		}
+	} else if hasParams {
+		data = []byte(c.String("params"))
+		if len(data) > maxRemoteParamsSize {
+			return nil, fmt.Errorf("parameters exceed maximum allowed size of %d bytes", maxRemoteParamsSize)
+		}
+	} else {
+		data = []byte("{}")
+	}
+
+	data = bytes.TrimSpace(data)
+	if !json.Valid(data) {
+		if hasFile || hasStdin {
+			return nil, errors.New("parameters must be valid JSON")
+		}
+		return nil, errors.New("--params must be a JSON object")
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return nil, errors.New("parameters must be a JSON object")
+	}
+	if obj == nil {
+		return nil, errors.New("parameters must be a JSON object")
+	}
+	return json.RawMessage(data), nil
 }

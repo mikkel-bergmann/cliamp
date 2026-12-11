@@ -3,38 +3,96 @@
 package upgrade
 
 import (
-	"encoding/json"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
+	"unicode"
+
+	"github.com/bjarneo/cliamp/internal/httpclient"
 )
 
-const repo = "bjarneo/cliamp"
+const (
+	repo         = "bjarneo/cliamp"
+	maxRedirects = 10
+)
 
-var httpClient = &http.Client{Timeout: 30 * time.Second}
+func httpsOnlyRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("refusing non-HTTPS redirect to %q", req.URL.Scheme)
+	}
+	return nil
+}
+
+func newUpgradeClient(timeout time.Duration) *http.Client {
+	c := httpclient.NewAPI(timeout)
+	c.CheckRedirect = httpsOnlyRedirect
+	return c
+}
+
+// httpClient serves the GitHub API and checksum requests.
+var httpClient = newUpgradeClient(30 * time.Second)
+
+// downloadClient fetches the release binary. A client timeout also covers the
+// body read, so this client has none and a slow connection can finish the
+// download. downloadIdleTimeout ends a download that stops sending.
+var downloadClient = newUpgradeClient(0)
+
+// downloadIdleTimeout is the longest wait of the binary download for the
+// response headers or for the next body bytes.
+var downloadIdleTimeout = 30 * time.Second
+
+// errDownloadStalled ends a binary download that got no data within
+// downloadIdleTimeout.
+var errDownloadStalled = errors.New("download stalled")
+
+// releaseMaxBytes limits the releases/latest response. releaseListMaxBytes
+// limits the list of up to 100 releases. Each release lists its assets, so
+// the list is larger than 1 MiB.
+const (
+	releaseMaxBytes     = 1 << 20
+	releaseListMaxBytes = 16 << 20
+)
 
 type release struct {
 	TagName string `json:"tag_name"`
+	Draft   bool   `json:"draft"`
 }
 
 // Run checks for a newer release and replaces the current binary if one is found.
-func Run(currentVersion string) error {
-	latest, err := latestVersion()
+func Run(currentVersion string, prerelease bool) error {
+	latest, err := latestVersion(prerelease)
 	if err != nil {
 		return fmt.Errorf("checking latest version: %w", err)
 	}
 
-	if currentVersion != "" && currentVersion == latest {
+	isDev := currentVersion == "" || currentVersion == "dev"
+
+	// With prerelease, the user can run a build newer than every listed
+	// release. An older release must not replace it.
+	if !isDev && (currentVersion == latest || prerelease && notNewer(latest, currentVersion)) {
 		fmt.Printf("Already up to date (%s)\n", currentVersion)
 		return nil
 	}
 
-	if currentVersion == "" {
-		fmt.Printf("Latest release is %s, downloading...\n", latest)
+	if isDev {
+		releaseType := "release"
+		if prerelease {
+			releaseType = "prerelease"
+		}
+		fmt.Printf("Latest %s is %s, downloading...\n", releaseType, latest)
 	} else {
 		fmt.Printf("Upgrading %s → %s\n", currentVersion, latest)
 	}
@@ -44,7 +102,9 @@ func Run(currentVersion string) error {
 		binaryName += ".exe"
 	}
 
-	url := fmt.Sprintf("https://github.com/%s/releases/latest/download/%s", repo, binaryName)
+	baseURL := fmt.Sprintf("https://github.com/%s/releases/download/%s", repo, url.PathEscape(latest))
+	checksumURL := baseURL + "/checksums.txt"
+	binaryURL := baseURL + "/" + binaryName
 
 	fmt.Printf("Downloading %s...\n", binaryName)
 
@@ -57,7 +117,11 @@ func Run(currentVersion string) error {
 		return fmt.Errorf("resolving binary path: %w", err)
 	}
 
-	if err := downloadAndReplace(url, exe); err != nil {
+	expectedHash, err := releaseChecksum(checksumURL, binaryName)
+	if err != nil {
+		return fmt.Errorf("verifying release checksum: %w", err)
+	}
+	if err := downloadAndReplace(binaryURL, exe, expectedHash); err != nil {
 		return err
 	}
 
@@ -65,8 +129,12 @@ func Run(currentVersion string) error {
 	return nil
 }
 
-func latestVersion() (string, error) {
-	url := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+func latestVersion(prerelease bool) (string, error) {
+	endpoint := "releases/latest"
+	if prerelease {
+		endpoint = "releases?per_page=100"
+	}
+	url := fmt.Sprintf("https://api.github.com/repos/%s/%s", repo, endpoint)
 	resp, err := httpClient.Get(url)
 	if err != nil {
 		return "", err
@@ -77,20 +145,109 @@ func latestVersion() (string, error) {
 		return "", fmt.Errorf("GitHub API returned %s", resp.Status)
 	}
 
-	var r release
-	// Limit response body to 1 MB to prevent unbounded memory usage.
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&r); err != nil {
+	if !prerelease {
+		var r release
+		if err := httpclient.ReadJSON(resp.Body, releaseMaxBytes, &r); err != nil {
+			return "", fmt.Errorf("parsing response: %w", err)
+		}
+		return validTag(r.TagName)
+	}
+
+	var releases []release
+	if err := httpclient.ReadJSON(resp.Body, releaseListMaxBytes, &releases); err != nil {
 		return "", fmt.Errorf("parsing response: %w", err)
 	}
-	return r.TagName, nil
+	return newestRelease(releases)
 }
 
-func downloadAndReplace(url, destPath string) error {
+// newestRelease returns the tag of the release with the highest SemVer
+// version that is not a draft. Stable releases count too, so a stable release
+// that follows a prerelease wins over it. Tags that are not SemVer versions
+// are skipped.
+func newestRelease(releases []release) (string, error) {
+	var best string
+	var bestVersion version
+	for _, r := range releases {
+		v, ok := parseVersion(r.TagName)
+		if r.Draft || !ok {
+			continue
+		}
+		if best == "" || v.compare(bestVersion) > 0 {
+			best, bestVersion = r.TagName, v
+		}
+	}
+	if best == "" {
+		return "", errors.New("no releases found")
+	}
+	return validTag(best)
+}
+
+func validTag(tag string) (string, error) {
+	if tag == "" || tag == "." || tag == ".." ||
+		strings.Contains(tag, "..") ||
+		strings.ContainsAny(tag, "/\\?#%") ||
+		strings.IndexFunc(tag, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return "", errors.New("release response contains an invalid tag")
+	}
+	return tag, nil
+}
+
+func releaseChecksum(url, binaryName string) (string, error) {
 	resp, err := httpClient.Get(url)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("checksum download failed: %s", resp.Status)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > 1<<20 {
+		return "", errors.New("checksum file is too large")
+	}
+	for line := range strings.Lines(string(data)) {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || strings.TrimPrefix(fields[1], "*") != binaryName {
+			continue
+		}
+		if len(fields[0]) != sha256.Size*2 {
+			return "", fmt.Errorf("invalid SHA-256 entry for %s", binaryName)
+		}
+		if _, err := hex.DecodeString(fields[0]); err != nil {
+			return "", fmt.Errorf("invalid SHA-256 entry for %s", binaryName)
+		}
+		return strings.ToLower(fields[0]), nil
+	}
+	return "", fmt.Errorf("no SHA-256 entry for %s", binaryName)
+}
+
+func downloadAndReplace(url, destPath, expectedHash string) error {
+	if len(expectedHash) != sha256.Size*2 {
+		return errors.New("valid expected SHA-256 is required")
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	idle := time.AfterFunc(downloadIdleTimeout, func() {
+		cancel(fmt.Errorf("%w: no data for %s", errDownloadStalled, downloadIdleTimeout))
+	})
+	defer idle.Stop()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("downloading: %w", err)
 	}
+	resp, err := downloadClient.Do(req)
+	if err != nil {
+		if stall := stallError(ctx); stall != nil {
+			err = stall
+		}
+		return fmt.Errorf("downloading: %w", err)
+	}
 	defer resp.Body.Close()
+	// The headers arrived, so the first body bytes get a full idle window.
+	idle.Reset(downloadIdleTimeout)
 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("download failed: %s", resp.Status)
@@ -108,10 +265,36 @@ func downloadAndReplace(url, destPath string) error {
 	// Limit download to 200 MB to prevent unbounded disk usage from a
 	// rogue redirect or compromised CDN.
 	const maxBinarySize = 200 << 20
-	if _, err := io.Copy(tmp, io.LimitReader(resp.Body, maxBinarySize)); err != nil {
+	h := sha256.New()
+	body := &idleReader{r: resp.Body, timer: idle, timeout: downloadIdleTimeout}
+	written, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(body, maxBinarySize+1))
+	if err != nil {
 		tmp.Close()
 		os.Remove(tmpPath)
+		if stall := stallError(ctx); stall != nil {
+			return fmt.Errorf("downloading: %w", stall)
+		}
 		return fmt.Errorf("writing binary: %w", err)
+	}
+	if written == 0 || written > maxBinarySize {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return errors.New("download is empty or exceeds maximum size")
+	}
+	if resp.ContentLength >= 0 && written != resp.ContentLength {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return fmt.Errorf("truncated download: received %d of %d bytes", written, resp.ContentLength)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, expectedHash) {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return fmt.Errorf("SHA-256 mismatch: got %s", got)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return fmt.Errorf("syncing binary: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmpPath)
@@ -123,10 +306,68 @@ func downloadAndReplace(url, destPath string) error {
 		return fmt.Errorf("setting permissions: %w", err)
 	}
 
-	if err := os.Rename(tmpPath, destPath); err != nil {
+	if err := replaceExecutable(tmpPath, destPath); err != nil {
 		os.Remove(tmpPath)
-		return fmt.Errorf("replacing binary: %w (try running with sudo)", err)
+		if runtime.GOOS != "windows" {
+			return fmt.Errorf("replacing binary: %w (try running with sudo)", err)
+		}
+		return fmt.Errorf("replacing binary: %w", err)
 	}
 
+	return nil
+}
+
+// idleReader restarts timer each time a read returns data, so the timer
+// fires only when the body stops sending for timeout.
+type idleReader struct {
+	r       io.Reader
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (r *idleReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.timer.Reset(r.timeout)
+	}
+	return n, err
+}
+
+// stallError returns the stall error when the idle timer canceled ctx, and
+// nil otherwise. The canceled request reports only a generic context error.
+func stallError(ctx context.Context) error {
+	if cause := context.Cause(ctx); errors.Is(cause, errDownloadStalled) {
+		return cause
+	}
+	return nil
+}
+
+func replaceExecutable(sourcePath, destPath string) error {
+	if runtime.GOOS == "windows" {
+		return replaceExecutableOnWindows(sourcePath, destPath)
+	}
+	return os.Rename(sourcePath, destPath)
+}
+
+func replaceExecutableOnWindows(sourcePath, destPath string) error {
+	backupPath := filepath.Join(filepath.Dir(destPath), "."+filepath.Base(destPath)+".old")
+	if err := os.Remove(backupPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing previous binary backup: %w", err)
+	}
+
+	if err := os.Rename(destPath, backupPath); err != nil {
+		return fmt.Errorf("moving current binary aside: %w", err)
+	}
+
+	if err := os.Rename(sourcePath, destPath); err != nil {
+		if rollbackErr := os.Rename(backupPath, destPath); rollbackErr != nil {
+			return fmt.Errorf("installing new binary: %w; restoring current binary: %w", err, rollbackErr)
+		}
+		return fmt.Errorf("installing new binary: %w", err)
+	}
+
+	// Windows keeps the running executable locked. A leftover backup is
+	// harmless and will be removed before the next upgrade.
+	_ = os.Remove(backupPath)
 	return nil
 }

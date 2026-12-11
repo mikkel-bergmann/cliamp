@@ -1,16 +1,27 @@
 # Spotify Integration
 
-Cliamp can stream your [Spotify](https://www.spotify.com/) library directly through its audio pipeline. EQ, visualizer, and all effects apply. Requires a [Spotify Premium](https://www.spotify.com/premium/) account.
+Use Cliamp to stream your [Spotify](https://www.spotify.com/) library from the terminal. You need a [Spotify Premium](https://www.spotify.com/premium/) account.
 
-> **Windows:** Spotify is currently unavailable on Windows builds because the `go-librespot` playback backend used by cliamp does not compile there yet.
+Cliamp supports two playback backends under `[spotify]`:
+
+| Feature | `librespot` default | `soloist` optional |
+|---|---|---|
+| Audio quality | Up to 320 kbps Ogg Vorbis | Up to 24-bit 44.1 kHz lossless FLAC where supported |
+| External binary | None | Official Spotify Soloist binary, 90-day build lifetime |
+| Audio key refusals | Affected accounts fail with `aes key with code 1` | Plays through the official Spotify playback engine |
+| EQ, visualizers, mono, device switching | Linux, macOS, and Windows | Linux with PipeWire capture. Direct OS output on macOS and Windows |
+| Authentication | Browser OAuth | One-time Spotify Connect pairing and single-step Web API OAuth |
+| Song radio | Supported | Not available |
+
+> **Windows:** Every Windows source build needs CGO enabled and the MSYS2 MinGW64 toolchain because the Spotify provider is compiled in even when it is not configured. See [Building from source](../README.md#building-from-source) in the README. Pre-built Windows binaries from Releases include Spotify support.
 >
-> **Quick start:** run `cliamp setup`, pick Spotify, and follow the prompts. The recommended path is to register your own Spotify Developer app and paste its `client_id` — it gives you a private rate-limit quota and works for playback, library, and playlists. There's also a built-in shared `client_id` available for users who specifically need Spotify search.
+> **Quick start:** Run `cliamp setup spotify` and follow the prompts. Choose the built-in `librespot` backend for zero external dependencies, or choose **Spotify Soloist** for lossless audio and accounts that receive audio key refusals.
 
 ## Setup
 
 ### Recommended: bring your own client ID
 
-Register a Spotify Developer app and set `client_id` in `~/.config/cliamp/config.toml`:
+Register a Spotify Developer app. Set its `client_id` in `~/.config/cliamp/config.toml`:
 
 ```toml
 [spotify]
@@ -18,46 +29,145 @@ client_id = "your_client_id_here"
 bitrate = 320
 ```
 
-To register one:
+To register an app:
 
-1. Go to [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) and log in
-2. Click **Create app**
-3. Fill in a name (e.g. "cliamp") and description (anything works)
-4. Add `http://127.0.0.1:19872/login` as a **Redirect URI**
-5. Check **Web API** under "Which API/SDKs are you planning to use?"
-6. Click **Save**
-7. Open your app's **Settings** and copy the **Client ID**
+1. Go to [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) and sign in.
+2. Click **Create app**.
+3. Enter a name, such as "cliamp", and a description.
+4. Add `http://127.0.0.1:19872/login` as a **Redirect URI**.
+5. Select **Web API** under "Which API/SDKs are you planning to use?".
+6. Click **Save**.
+7. Open the app **Settings** and copy the **Client ID**.
 
-`bitrate` is optional. If omitted, cliamp uses `320`. Supported values are `96`, `160`, and `320`. Non-positive values (≤ 0) are treated as `320`. Other positive values are rounded to the nearest supported bitrate.
+`bitrate` is optional. If omitted, cliamp uses `320`. Supported values are `96`, `160`, and `320`. Values less than or equal to zero use `320`. cliamp rounds other positive values to the nearest supported bitrate.
 
-Run `cliamp`, select Spotify as a provider, and press Enter to sign in. Credentials are cached at `~/.config/cliamp/spotify_credentials.json`. Subsequent launches refresh silently.
+Run `cliamp`, select Spotify, and press Enter to sign in. With your own `client_id`, the browser completes two authorization steps in one tab: one for Web API access and one for playback. The built-in client path needs one step. cliamp stores credentials in `~/.config/cliamp/spotify_credentials.json`. Later launches refresh them without a message.
 
-### Newer apps and the search caveat
+### Development Mode search page size
 
-Apps registered in Development Mode (the default for anything created on developer.spotify.com after Nov 27, 2024) **still work for almost everything** — playback, your library, your playlists, save/follow actions, OAuth itself. The one specific thing they can't do is hit Spotify's **catalog endpoints**: `/v1/search` and a handful of related endpoints.
+Spotify introduced the current Development Mode restrictions for new apps on February 11, 2026. It migrated existing Development Mode apps on March 9, 2026. Extended Quota Mode apps are not affected. See the Spotify [February 2026 migration guide](https://developer.spotify.com/documentation/web-api/tutorials/february-2026-migration-guide) for the full timeline.
 
-You'll see the catalog restriction as `400 "Invalid limit"` whenever you press <kbd>Ctrl+F</kbd> to search Spotify — Spotify [introduced this restriction on Nov 27, 2024](https://developer.spotify.com/blog/2024-11-27-changes-to-the-web-api) and rarely grants Extended Quota Mode to personal/non-commercial apps. Cliamp surfaces a friendlier error explaining what's actually wrong instead of the raw "Invalid limit" message.
+Search remains available in Development Mode, but `/v1/search` accepts at most **10 results per request**. A larger request returns `400 "Invalid limit"`. This does not mean search is blocked. Cliamp uses `offset` to page results in groups of 10. <kbd>Ctrl+F</kbd> asks for 20 results of each kind — albums, tracks, and episodes — so a Development Mode app fetches them as two pages of 10.
 
-If you don't use Spotify search often, your own `client_id` is the better choice — keep it.
+Other Development Mode changes remove endpoints such as `/v1/browse/new-releases`. They restrict playlist items to playlists the user owns or collaborates on. `/v1/search` remains available and does not require Extended Quota Mode.
 
 ### Alternative: built-in shared client ID
 
-If Spotify search is essential to you and your own app hits the dev-mode restriction above, drop the `client_id` line:
+To use no registered app, omit the `client_id` line:
 
 ```toml
 [spotify]
 bitrate = 320
 ```
 
-cliamp falls back to a built-in `client_id` (the same one [librespot](https://github.com/librespot-org/librespot) and [spotify-player](https://github.com/aome510/spotify-player) ship with) which predates the Nov 27, 2024 cutoff and retains catalog access.
+cliamp uses a built-in `client_id`. [librespot](https://github.com/librespot-org/librespot) and [spotify-player](https://github.com/aome510/spotify-player) use the same client ID.
 
-> **Heads-up — shared rate limit:** The built-in `client_id` is shared with every librespot-, spotify-player-, and cliamp user worldwide. Spotify's per-app quota is global, so when the pool is busy you may see `429 Too Many Requests` errors during search or playlist loading. Cliamp retries with backoff, but persistent 429s mean the pool is hot — your own `client_id` doesn't share that problem.
+> **Shared rate limit:** The built-in `client_id` is shared by librespot, spotify-player, and cliamp users worldwide. Spotify applies its per-app quota globally. A busy pool can cause `429 Too Many Requests` during search or playlist loading. Cliamp retries with backoff. Persistent 429 errors indicate a busy pool. Your own `client_id` has a separate quota.
+
+### Sign in on a remote machine
+
+The sign-in callback listens on `127.0.0.1:19872` of the machine that runs cliamp. When cliamp runs on a remote machine over SSH, the browser on your computer cannot reach this callback. To sign in, forward the port from your computer to the remote machine:
+
+```sh
+ssh -L 19872:127.0.0.1:19872 user@remote-host
+```
+
+1. Connect with the command above.
+2. In this SSH session, run `cliamp`, select Spotify, and press `Enter`.
+3. Open the sign-in URL from the provider panel in the browser on your computer. The panel wraps a long URL over several rows. In a terminal that supports OSC 8 hyperlinks, click any row of the URL to open the full URL. Some terminals need a modifier key, such as `Ctrl` or `Cmd`. In other terminals, join the rows when you copy them. cliamp also writes the URL to `~/.config/cliamp/cliamp.log` on the remote machine.
+4. Approve the sign-in. Spotify sends the browser to `http://127.0.0.1:19872/login`, and SSH forwards this request to cliamp on the remote machine.
+
+cliamp stores the credentials on the remote machine. You need the forwarded port again only for a new sign-in.
+
+## Spotify Soloist backend
+
+[Spotify Soloist](https://developer.spotify.com/documentation/soloist) is the official headless Spotify player from Spotify. Use it in place of `go-librespot` when you want lossless FLAC audio or when your account receives audio key refusals.
+
+Supported systems are Linux on `amd64`, `arm64`, and `arm`, macOS on Apple Silicon `arm64`, and Windows on `amd64`. Spotify does not publish a Soloist build for Intel macOS.
+
+### Set up Spotify Soloist
+
+1. Open [developer.spotify.com/dashboard/soloist](https://developer.spotify.com/dashboard/soloist) and generate a personal Soloist API key with a Premium account.
+2. Run `cliamp setup spotify` and select **Spotify Soloist**.
+3. Enter your Soloist API key, or enter `$SOLOIST_API_KEY` to read it from the environment.
+4. Enter an optional Developer app `client_id` if you want a private Web API search and library quota.
+5. Accept the prompt to download and install the official Soloist binary from Spotify.
+6. Accept the pairing prompt, open Spotify on a phone or computer on the same local network, and pick your device name in the device picker.
+
+To configure `[spotify]` directly in `~/.config/cliamp/config.toml`, add these lines:
+
+```toml
+[spotify]
+backend = "soloist"
+soloist_api_key = "${SOLOIST_API_KEY}"
+soloist_quality = "lossless"
+soloist_device = "cliamp"
+# Optional: set your own Developer app client_id for a private Web API quota
+# client_id = "your_client_id_here"
+```
+
+Then install and pair Soloist from the terminal:
+
+```sh
+cliamp spotify soloist install
+cliamp spotify soloist pair
+```
+
+Settings in `[spotify]` for Soloist:
+
+| Key | Default | Description |
+|---|---|---|
+| `backend` | `librespot` | Playback backend: `librespot` or `soloist`. |
+| `soloist_api_key` | unset | Personal Soloist API key. Falls back to `SOLOIST_API_KEY` in the environment. |
+| `soloist_quality` | `lossless` | Quality ceiling: `normal`, `high`, `very_high`, or `lossless`. |
+| `soloist_device` | `cliamp` | Spotify Connect device name shown during pairing. |
+| `soloist_path` | unset | Explicit path to the `soloist` binary. Blank uses `~/.local/share/cliamp/soloist/soloist` or `PATH`. |
+| `soloist_capture` | auto | Linux PipeWire PCM capture. Set to `false` to play directly through OS audio. |
+
+With `backend = "soloist"`, cliamp opens one browser OAuth tab for the Spotify Web API to browse playlists, saved albums, search, Liked Songs, and lyrics. It does not open a `go-librespot` playback session. Cliamp owns the queue, disables Soloist shuffle and repeat, handles Spotify track relinking, stops Spotify Autoplay when a track finishes, and plays Spotify tracks alongside local files, radio, and other providers in one queue.
+
+> **API key privacy:** Keep your Soloist API key private. Prefer `soloist_api_key = "${SOLOIST_API_KEY}"` or `SOLOIST_API_KEY` in your shell environment rather than committing a raw key to dotfiles. Soloist accepts the key as a command-line argument at daemon start, so other processes running as your user can inspect process arguments. Cliamp never writes the key to `cliamp.log` or status output.
+
+### Soloist audio routing
+
+Spotify Soloist has no raw PCM stdout mode. It outputs audio to the operating system audio server: PipeWire or PulseAudio on Linux, Core Audio on macOS, and WASAPI on Windows.
+
+| Feature | Linux with PipeWire capture | macOS, Windows, and Linux direct mode |
+|---|---|---|
+| Play, pause, stop, seek, volume, progress | Yes | Yes |
+| Queue advance across mixed providers | Yes | Yes |
+| Synced lyrics, playlists, search, favorites, IPC | Yes | Yes |
+| Lossless FLAC audio | Yes | Yes |
+| Visualizers | Yes | No, stays flat |
+| 10-band EQ and mono output | Yes | No |
+| Cliamp output device switching | Yes | Linux direct forwards `audio_device` at start |
+
+- **Linux with PipeWire**: When `pactl` and `parec` or `pw-record` are installed and PipeWire responds, cliamp creates a private virtual sink and captures raw 44.1 kHz float32 stereo PCM into its Beep audio pipeline. The 10-band EQ, all visualizers, mono output, volume, and output device switching work as they do for local files. Set `soloist_capture = false` to bypass PipeWire capture and send Soloist audio straight to the OS output device.
+- **macOS, Windows, and Linux direct mode**: Soloist plays straight to Core Audio, WASAPI, PipeWire, or PulseAudio without routing PCM through cliamp. Visualizers remain flat and cliamp EQ, mono, and playback speed do not process the audio. Use `backend = "librespot"` if you need visualizers and EQ on macOS or Windows and your account does not receive audio key refusals. On Linux in direct mode, cliamp forwards `audio_device` to Soloist with `--pipewire-device`.
+
+### Manage, update, and switch back
+
+Spotify Soloist builds expire 90 days after release. Cliamp logs a warning when 7 days or fewer remain and stops playback with an error when the build expires.
+
+```sh
+cliamp spotify soloist install         # prompt and install the official binary
+cliamp spotify soloist install --yes   # install without prompting
+cliamp spotify soloist update          # download a newer build after expiry
+cliamp spotify soloist pair            # pair or re-pair through Spotify Connect
+cliamp spotify soloist status          # inspect binary, expiry, pairing, and audio mode
+```
+
+Cliamp stores the managed binary, paired Connect session data, and a 512 MB bounded playback cache under `~/.local/share/cliamp/soloist/`. Updating the binary keeps your API key and Connect pairing.
+
+To switch back to `go-librespot`, set `backend = "librespot"` or remove `backend` from `[spotify]`, or re-run `cliamp setup spotify`. Your Soloist binary and Connect pairing stay on disk for later use.
 
 ## Usage
 
-Once authenticated, Spotify appears as a provider alongside Navidrome and local playlists. Press `Esc`/`b` to open the provider browser and select Spotify.
+After authentication, Spotify appears in the provider list. Press `Esc`/`b` to open the provider browser and select Spotify.
 
-Your Spotify playlists are listed in the provider panel. Navigate with the arrow keys and press `Enter` to load one. Tracks are streamed through cliamp's audio pipeline, so EQ, visualizer, mono, and all other effects work exactly as with local files.
+The provider panel lists your Spotify playlists and saved albums. Use the arrow keys to select one and press `Enter` to load it. Tracks stream through the cliamp audio pipeline. EQ, the visualizer, mono, and other effects work as they do for local files.
+
+Cliamp opens each Spotify stream in the background and shows `Buffering...` until audio starts. The UI stays responsive while it waits. If the connection drops mid-track, cliamp plays silence, reconnects, and resumes at the same position. After 5 failed attempts, it moves to the next track.
 
 ## Controls
 
@@ -66,32 +176,70 @@ When focused on the provider panel:
 | Key | Action |
 |---|---|
 | `Up` `Down` / `j` `k` | Navigate playlists |
-| `Enter` | Load the selected playlist |
-| `Tab` | Switch between provider and playlist focus |
+| `Enter` | Load the selected playlist. On the sign-in prompt, sign in. |
+| `Ctrl+R` | Reload playlists and tracks from Spotify |
+| `Tab` | Return to playback controls, starting at Source when visible ([navigation](keybindings.md#navigation)) |
 | `Esc` / `b` | Open provider browser |
 
-After loading a playlist you return to the standard playlist view with all the usual controls (seek, volume, EQ, shuffle, repeat, queue, search, lyrics).
+After you load a playlist, Cliamp returns to the standard playlist view. Use the usual controls for seek, volume, EQ, shuffle, repeat, queue, search, and lyrics.
 
-## Playlists
+Large playlists fill in as they load. Cliamp shows the first tracks, appends the remaining pages in the background, and stays usable while the list arrives.
 
-Only playlists in your Spotify library are shown. This includes playlists you've created and playlists you've saved (followed). If a public playlist doesn't appear, open Spotify and click **Save** on it first. There's no need to copy tracks to a new playlist.
+## Playlists and albums
+
+The provider lists both playlists and saved albums in the Spotify library. Playlists include those you created and saved, or followed. If a public playlist is missing, open Spotify and click **Save** first.
+
+Spotify lets apps read the tracks of only the playlists that you own or collaborate on. A followed playlist can fail to open with `403`. To play it, add its tracks to your own playlist in Spotify.
+
+Saved albums appear under a **Saved albums** section, labelled `Artist - Album` and sorted alphabetically by artist. These are the albums in **Your Library**. To add one, open the album in Spotify and click **Save**. Selecting a saved album loads all of its tracks in disc and track order.
+
+An album in the <kbd>Ctrl+F</kbd> results is added to the end of the playlist when you press `Enter`, and its first track starts. Press `R` instead to replace the playlist with the album. When the playlist is not empty, `R` asks first, and `Enter` confirms.
+
+## Add tracks to a playlist
+
+In the <kbd>Ctrl+F</kbd> results, select a track and press `p`. The picker lists only the playlists that you own or collaborate on. Select `+ New Playlist...` to create a private playlist. If the add fails, the error shows on the picker.
+
+## Favorites and Liked Songs
+
+Press `f` on a Spotify track to toggle its favorite ♥. cliamp saves the favorite
+locally and also saves the track to **Liked Songs**. Press `f` again to remove
+the favorite and remove the track from Liked Songs. The key works in the
+playlist, the Local playlists, and `Ctrl+F` results.
+
+cliamp calls `PUT` and `DELETE /v1/me/library` with the `user-library-modify`
+scope, which cliamp requests at sign-in. The local favorite is the source of
+truth. If Spotify rejects the call, the local favorite stays and the status bar
+shows a warning. To fix a scope error, run `cliamp spotify reset` and sign in
+again. A like that you add in the Spotify app does not appear as a favorite in
+cliamp. Episodes stay local favorites only.
 
 ## Podcasts
 
-Podcast episodes work like tracks. Press `Ctrl+F` to search Spotify and matching episodes (for example "Joe Rogan") appear alongside songs; press `Enter` to play. Playlists that mix songs and episodes load and play both.
+Podcast episodes work as tracks. Press `Ctrl+F` to search Spotify. Matching episodes, such as "Joe Rogan", appear with songs. Press `Enter` to play. Playlists can load and play both songs and episodes.
 
 ## Troubleshooting
 
-- **"OAuth failed"**: Make sure your redirect URI is exactly `http://127.0.0.1:19872/login` in the Spotify dashboard (no trailing slash).
-- **Playlist not showing**: You must save/follow the playlist in Spotify for it to appear. Only your library playlists are listed.
-- **Playback issues**: Spotify integration requires a Premium account. Free accounts cannot stream.
-- **Re-authenticate**: Run `cliamp spotify reset` to clear stored credentials, then relaunch cliamp and select Spotify to sign in again. (Equivalent to deleting `~/.config/cliamp/spotify_credentials.json` manually.)
-- **Persistent "rate-limited" errors on `/v1/me`**: Your stored auth has expired or been revoked. Cliamp will detect this on most launches and prompt you to sign in again, but if it does not, run `cliamp spotify reset` and re-authenticate. This is *not* a real Spotify rate limit — waiting will not resolve it.
-- **`429 Too Many Requests` on search or playlist loading (using the built-in fallback)**: The built-in `client_id` is shared with every librespot- and spotify-player-based client; when the global pool is busy, Spotify caps requests for everyone using it. Cliamp retries with exponential backoff, but if the errors keep returning the simplest fix is to register your own developer app and set `client_id` in `[spotify]` — your personal app gets its own quota.
-- **"search blocked — your client_id is too new" on <kbd>Ctrl+F</kbd>**: Your registered Spotify Developer app is in Development Mode and can't hit `/v1/search` (Spotify's Nov 27, 2024 change). Everything else on your app — playback, library, playlists, save/follow — still works fine. Either remove `client_id` from `[spotify]` to use the built-in fallback for search, or just don't use Spotify search and keep your own app.
+- **"OAuth failed"**: Ensure the Spotify dashboard redirect URI is exactly `http://127.0.0.1:19872/login`, without a trailing slash. The temporary callback server listens only on this local address and does not accept connections from the network. On a remote machine, see [Sign in on a remote machine](#sign-in-on-a-remote-machine).
+- **Two authorization steps**: This is expected with your own `client_id`. After you approve Web API access, the same browser tab redirects to create a playback credential with the required Spotify built-in identity.
+- **Playlist not showing**: Save or follow the playlist in Spotify. The provider lists only library playlists.
+- **Playback issues**: Spotify integration needs a Premium account. Free accounts cannot stream.
+- **Re-authenticate**: When cliamp asks you to sign in, select Spotify and press `Enter`. If the sign-in fails, the prompt stays, so press `Enter` again to retry. To clear stored credentials, run `cliamp spotify reset`. This is the same as deleting `~/.config/cliamp/spotify_credentials.json`.
+- **Expired or revoked authorization**: When Spotify rejects the access token with `401 Unauthorized` or revokes the refresh token, cliamp asks for a new sign-in. The provider list and playback both show the prompt. Press `Enter` on the prompt to sign in again. You do not need to restart cliamp.
+- **`Spotify refused the audio key for this track`**: Spotify accepted the sign-in but refused the audio key of the track. `cliamp.log` shows `failed retrieving aes key with code 1`. On some accounts, Spotify refuses the key for every track under `go-librespot`. Switch to the official [Spotify Soloist backend](#spotify-soloist-backend) with `cliamp setup spotify` to play these accounts.
+- **`Soloist binary not found`**: Run `cliamp spotify soloist install` or `cliamp setup spotify` to download the official binary, or set `soloist_path` to an existing executable.
+- **`Soloist build expired`**: Spotify Soloist builds expire 90 days after release and exit with code `10`. Run `cliamp spotify soloist update` to download a newer build. Your API key and Connect pairing stay intact.
+- **`Soloist is not paired`**: Run `cliamp spotify soloist pair` and select the device name in the Spotify app on the same local network. If the device does not appear, confirm both devices share the same LAN, check that your router or VPN does not block mDNS on UDP port 5353, and allow `soloist.exe` through Windows Firewall.
+- **`another Soloist process is already using cliamp's Soloist data directory`**: Close the other cliamp or Soloist process that uses `~/.local/share/cliamp/soloist/data`.
+- **`Soloist API key is missing`**: Generate a key at [developer.spotify.com/dashboard/soloist](https://developer.spotify.com/dashboard/soloist) and set `soloist_api_key` in `[spotify]` or `SOLOIST_API_KEY` in the environment.
+- **Visualizer is flat and EQ has no effect with Soloist on macOS or Windows**: This is expected. Soloist sends audio straight to Core Audio or WASAPI without passing PCM samples through cliamp, so cliamp visualizers, EQ, mono, and speed do not process it. PipeWire PCM capture is Linux-only. If your account does not receive audio key refusals, set `backend = "librespot"` to route Spotify through cliamp's Beep pipeline with full visualizers and EQ.
+- **No EQ or visualizer with Soloist on Linux**: Run `cliamp spotify soloist status` to inspect the active audio mode. PipeWire PCM capture requires `pactl` plus `parec` or `pw-record` on `PATH` and a running PipeWire server, and requires `soloist_capture` not set to `false`.
+- **`403` when you open a followed playlist**: Spotify lets apps read only the playlists that you own or collaborate on. Add the tracks to your own playlist in Spotify, then open that playlist.
+- **`429 Too Many Requests`, including `rate-limited on /v1/me`**: Spotify accepted the credentials and throttled the *app*, so re-authenticating does not help. With the built-in `client_id`, the quota is shared with librespot- and spotify-player-based clients worldwide, and a busy pool limits every client that uses it. Cliamp retries with exponential backoff, honoring `Retry-After`. If `Retry-After` is longer than 1 minute, cliamp shows the error at once and does not wait. A `Retry-After` of hours (for example `86400`) means the app has no quota left for that window: register a developer app and set `client_id` in `[spotify]`. Your app has a separate quota.
+- **`400 "Invalid limit"` on <kbd>Ctrl+F</kbd>**: Development Mode apps limit `/v1/search` to 10 results per request. Cliamp pages results automatically. This error means the limit is now less than 10. Open an issue.
 
 ## Requirements
 
 - Spotify Premium account
-- No additional system dependencies beyond cliamp itself
-- A registered app at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) is **optional** — cliamp ships with a built-in fallback `client_id`
+- A registered app at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) is **optional**: cliamp has a built-in fallback `client_id`
+- Built-in `librespot` backend: no extra system dependencies beyond cliamp itself
+- Optional `soloist` backend: a personal Soloist API key from [developer.spotify.com/dashboard/soloist](https://developer.spotify.com/dashboard/soloist), the official `soloist` binary installed by `cliamp setup spotify` or `cliamp spotify soloist install`, and `pactl` plus `parec` or `pw-record` on Linux for PipeWire PCM capture

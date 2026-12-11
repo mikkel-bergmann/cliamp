@@ -3,20 +3,20 @@ package netease
 
 import (
 	"bufio"
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bjarneo/cliamp/internal/httpclient"
+	"github.com/bjarneo/cliamp/internal/ytdlcookies"
 	"github.com/bjarneo/cliamp/playlist"
 	"github.com/bjarneo/cliamp/provider"
 	"github.com/bjarneo/cliamp/resolve"
@@ -29,12 +29,23 @@ var (
 
 const (
 	defaultAPIBase = "https://music.163.com"
-	probeURL       = "https://music.163.com/#/playlist?id=3778678"
 	apiTimeout     = 15 * time.Second
 	// neteaseCodeOK is the application-level success code in NetEase API
 	// responses. It happens to share the value of HTTP 200 but is a distinct
 	// field, so it gets its own constant rather than comparing to http.StatusOK.
 	neteaseCodeOK = 200
+	// tracksTimeout bounds one playlist load. A long playlist needs one song
+	// detail request for each songDetailBatchSize tracks. The HTTP client
+	// limits each request to apiTimeout.
+	tracksTimeout = 2 * time.Minute
+	// songDetailBatchSize is the number of song IDs in one /api/song/detail
+	// request. The endpoint returns at most about 200 songs for one request
+	// and drops the other IDs without an error, so keep this value low.
+	songDetailBatchSize = 100
+	// maxResponseBody limits each NetEase JSON response to 20 MiB.
+	maxResponseBody = 20 << 20
+	// maxPages limits user playlist pagination so a looping API response stops.
+	maxPages = 100
 )
 
 // ErrNotAuthenticated is returned when browser cookies do not contain a
@@ -45,6 +56,7 @@ var ErrNotAuthenticated = errors.New("netease: browser session is not signed in"
 type Config struct {
 	Enabled     bool
 	CookiesFrom string
+	CookiesFile string // Netscape-format cookies file; takes precedence over CookiesFrom
 	UserID      string
 }
 
@@ -72,10 +84,12 @@ var charts = []chartPlaylist{
 
 // Provider implements playlist.Provider and provider.Searcher.
 type Provider struct {
-	apiBase     string
-	httpClient  *http.Client
-	cookiesFrom string
-	userID      string
+	apiBase          string
+	httpClient       *http.Client
+	cookiesFrom      string
+	cookiesFile      string
+	configuredUserID string
+	userID           string
 
 	mu           sync.Mutex
 	cookieHeader string
@@ -84,26 +98,29 @@ type Provider struct {
 }
 
 // NewFromConfig returns a provider, or nil when NetEase is not enabled.
-// Sets resolve's yt-dlp cookies as a side effect when CookiesFrom is non-empty
-// so URL resolution uses the same signed-in browser session.
+// Registers NetEase's yt-dlp cookie source so resolution and playback use the
+// same signed-in browser session, or cookies file, without affecting other
+// providers.
 func NewFromConfig(cfg Config) *Provider {
 	if !cfg.Enabled {
 		return nil
 	}
 	cfg.CookiesFrom = strings.TrimSpace(cfg.CookiesFrom)
-	if cfg.CookiesFrom != "" {
-		resolve.SetYTDLCookiesFrom(cfg.CookiesFrom)
-	}
+	resolve.SetYTDLCookiesForHost("music.163.com", cfg.CookiesFrom)
+	resolve.SetYTDLCookiesFileForHost("music.163.com", cfg.CookiesFile)
 	return New(cfg)
 }
 
 // New creates a NetEase provider.
 func New(cfg Config) *Provider {
+	uid := strings.TrimSpace(cfg.UserID)
 	return &Provider{
-		apiBase:     defaultAPIBase,
-		httpClient:  &http.Client{Timeout: apiTimeout},
-		cookiesFrom: strings.TrimSpace(cfg.CookiesFrom),
-		userID:      strings.TrimSpace(cfg.UserID),
+		apiBase:          defaultAPIBase,
+		httpClient:       httpclient.NewAPI(apiTimeout),
+		cookiesFrom:      strings.TrimSpace(cfg.CookiesFrom),
+		cookiesFile:      strings.TrimSpace(cfg.CookiesFile),
+		configuredUserID: uid,
+		userID:           uid,
 	}
 }
 
@@ -122,11 +139,19 @@ func (p *Provider) Refresh() {
 	p.cookieHeader = ""
 	p.playlists = nil
 	p.account = nil
+	p.userID = p.configuredUserID
 }
 
 // CheckLogin verifies that the given browser has a signed-in NetEase account.
 func CheckLogin(ctx context.Context, browser string) (Account, error) {
 	p := New(Config{Enabled: true, CookiesFrom: browser})
+	return p.Account(ctx)
+}
+
+// CheckLoginFile verifies that the Netscape cookies file holds a signed-in
+// NetEase account.
+func CheckLoginFile(ctx context.Context, path string) (Account, error) {
+	p := New(Config{Enabled: true, CookiesFile: path})
 	return p.Account(ctx)
 }
 
@@ -184,7 +209,7 @@ func (p *Provider) Playlists() ([]playlist.PlaylistInfo, error) {
 	defer cancel()
 
 	var infos []playlist.PlaylistInfo
-	if userID == "" && p.cookiesFrom != "" {
+	if userID == "" && (p.cookiesFrom != "" || p.cookiesFile != "") {
 		acc, err := p.Account(ctx)
 		if err != nil {
 			return nil, err
@@ -212,18 +237,92 @@ func (p *Provider) Tracks(playlistID string) ([]playlist.Track, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), apiTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), tracksTimeout)
 	defer cancel()
 
-	params := url.Values{"id": {id}}
-	var resp playlistDetailResponse
-	if err := p.apiGet(ctx, "/api/playlist/detail", params, &resp); err != nil {
+	songs, err := p.playlistSongs(ctx, id)
+	if err != nil {
 		return nil, err
+	}
+	return songsToTracks(songs), nil
+}
+
+// playlistSongs returns every song of the playlist in playlist order. The v6
+// detail endpoint returns all the track IDs but only a preview of the songs.
+// /api/song/detail supplies the songs that the preview does not cover. An ID
+// that the song lookup does not return is left out.
+func (p *Provider) playlistSongs(ctx context.Context, id string) ([]song, error) {
+	params := url.Values{"id": {id}, "n": {"100000"}, "s": {"0"}}
+	var resp playlistDetailResponse
+	if err := p.apiGet(ctx, "/api/v6/playlist/detail", params, &resp); err != nil {
+		return nil, fmt.Errorf("netease: playlist detail: %w", err)
 	}
 	if resp.Code != neteaseCodeOK {
 		return nil, fmt.Errorf("netease: playlist detail failed with code %d", resp.Code)
 	}
-	return songsToTracks(resp.Result.Tracks), nil
+	known := make(map[int64]song, len(resp.Playlist.TrackIDs))
+	preview := make([]song, 0, len(resp.Playlist.Tracks))
+	for _, t := range resp.Playlist.Tracks {
+		s := song(t)
+		known[s.ID] = s
+		preview = append(preview, s)
+	}
+	if len(resp.Playlist.TrackIDs) == 0 {
+		return preview, nil
+	}
+
+	var missing []int64
+	queued := map[int64]bool{}
+	for _, t := range resp.Playlist.TrackIDs {
+		if _, ok := known[t.ID]; !ok && !queued[t.ID] {
+			queued[t.ID] = true
+			missing = append(missing, t.ID)
+		}
+	}
+	if err := p.songDetails(ctx, missing, known); err != nil {
+		return nil, err
+	}
+
+	songs := make([]song, 0, len(resp.Playlist.TrackIDs))
+	for _, t := range resp.Playlist.TrackIDs {
+		if s, ok := known[t.ID]; ok {
+			songs = append(songs, s)
+		}
+	}
+	return songs, nil
+}
+
+// songDetails looks up the songs of ids in batches of songDetailBatchSize and
+// adds each song to into. A failed batch fails the whole lookup.
+func (p *Provider) songDetails(ctx context.Context, ids []int64, into map[int64]song) error {
+	for start := 0; start < len(ids); start += songDetailBatchSize {
+		batch := ids[start:min(start+songDetailBatchSize, len(ids))]
+		params := url.Values{"ids": {idList(batch)}}
+		var resp songDetailResponse
+		if err := p.apiGet(ctx, "/api/song/detail", params, &resp); err != nil {
+			return fmt.Errorf("netease: song detail: %w", err)
+		}
+		if resp.Code != neteaseCodeOK {
+			return fmt.Errorf("netease: song detail failed with code %d", resp.Code)
+		}
+		for _, s := range resp.Songs {
+			into[s.ID] = s
+		}
+	}
+	return nil
+}
+
+// idList formats ids as the JSON array that /api/song/detail reads.
+func idList(ids []int64) string {
+	b := make([]byte, 0, 2+len(ids)*12)
+	b = append(b, '[')
+	for i, id := range ids {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = strconv.AppendInt(b, id, 10)
+	}
+	return string(append(b, ']'))
 }
 
 // SearchTracks searches NetEase songs.
@@ -258,7 +357,7 @@ func (p *Provider) userPlaylists(ctx context.Context, userID string) ([]playlist
 	}
 	const pageSize = 100
 	var out []playlist.PlaylistInfo
-	for offset := 0; ; offset += pageSize {
+	for page, offset := 0, 0; page < maxPages; page, offset = page+1, offset+pageSize {
 		params := url.Values{
 			"uid":    {strconv.FormatInt(uid, 10)},
 			"limit":  {strconv.Itoa(pageSize)},
@@ -407,14 +506,14 @@ func (p *Provider) apiGet(ctx context.Context, path string, params url.Values, o
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("netease: http status %s", resp.Status)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if err := httpclient.ReadJSON(resp.Body, maxResponseBody, out); err != nil {
 		return fmt.Errorf("netease: decode response: %w", err)
 	}
 	return nil
 }
 
 func (p *Provider) ensureCookieHeader(ctx context.Context) (string, error) {
-	if p.cookiesFrom == "" {
+	if p.cookiesFrom == "" && p.cookiesFile == "" {
 		return "", nil
 	}
 	p.mu.Lock()
@@ -425,7 +524,13 @@ func (p *Provider) ensureCookieHeader(ctx context.Context) (string, error) {
 	}
 	p.mu.Unlock()
 
-	header, err := extractBrowserCookieHeader(ctx, p.cookiesFrom)
+	var header string
+	var err error
+	if p.cookiesFile != "" {
+		header, err = fileCookieHeader(p.cookiesFile)
+	} else {
+		header, err = extractBrowserCookieHeader(ctx, p.cookiesFrom)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -436,39 +541,11 @@ func (p *Provider) ensureCookieHeader(ctx context.Context) (string, error) {
 }
 
 func extractBrowserCookieHeader(ctx context.Context, browser string) (string, error) {
-	if _, err := exec.LookPath("yt-dlp"); err != nil {
-		return "", fmt.Errorf("yt-dlp not found. Install with: %s", ytDLPInstallHint())
-	}
-	tmp, err := os.CreateTemp("", "cliamp-netease-cookies-*.txt")
+	data, err := ytdlcookies.ExportFromBrowser(ctx, browser)
 	if err != nil {
 		return "", err
 	}
-	path := tmp.Name()
-	tmp.Close()
-	os.Remove(path)
-	defer os.Remove(path)
-
-	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, "yt-dlp",
-		"--cookies-from-browser", browser,
-		"--cookies", path,
-		"--flat-playlist",
-		"--playlist-end", "1",
-		"--socket-timeout", "15",
-		"--print", "title",
-		probeURL,
-	)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return "", fmt.Errorf("netease: load browser cookies: %s: %w", msg, err)
-		}
-		return "", fmt.Errorf("netease: load browser cookies: %w", err)
-	}
-	header, err := cookieHeaderFromNetscapeFile(path)
+	header, err := cookieHeaderFromNetscape(data)
 	if err != nil {
 		return "", err
 	}
@@ -478,35 +555,35 @@ func extractBrowserCookieHeader(ctx context.Context, browser string) (string, er
 	return header, nil
 }
 
-func ytDLPInstallHint() string {
-	switch runtime.GOOS {
-	case "darwin":
-		return "brew install yt-dlp"
-	case "linux":
-		if _, err := exec.LookPath("apt-get"); err == nil {
-			return "sudo apt install yt-dlp"
-		}
-		if _, err := exec.LookPath("pacman"); err == nil {
-			return "sudo pacman -S yt-dlp"
-		}
-		return "pip install yt-dlp"
-	case "windows":
-		return "winget install yt-dlp"
-	default:
-		return "pip install yt-dlp"
+// fileCookieHeader reads the NetEase cookies from a Netscape-format cookies
+// file, without yt-dlp.
+func fileCookieHeader(path string) (string, error) {
+	header, err := cookieHeaderFromNetscapeFile(path)
+	if err != nil {
+		return "", fmt.Errorf("netease: read cookies file: %w", err)
 	}
+	if header == "" {
+		return "", fmt.Errorf("netease: no NetEase cookies found in %s", path)
+	}
+	return header, nil
 }
 
 func cookieHeaderFromNetscapeFile(path string) (string, error) {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	return cookieHeaderFromNetscape(data)
+}
 
+// cookieHeaderFromNetscape builds a Cookie header from the NetEase cookies in
+// Netscape data. Expired entries are skipped before the first entry of each
+// name is kept, for both browser exports and cookies files.
+func cookieHeaderFromNetscape(data []byte) (string, error) {
+	now := time.Now().Unix()
 	seen := map[string]bool{}
 	var pairs []string
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "# Netscape") || strings.HasPrefix(line, "# This file") {
@@ -518,6 +595,10 @@ func cookieHeaderFromNetscapeFile(path string) (string, error) {
 		}
 		domain := strings.TrimPrefix(fields[0], "#HttpOnly_")
 		if !isNetEaseCookieDomain(domain) {
+			continue
+		}
+		// 0 marks a session cookie, which does not expire.
+		if expires, err := strconv.ParseInt(fields[4], 10, 64); err == nil && expires != 0 && expires <= now {
 			continue
 		}
 		name := fields[5]
@@ -565,11 +646,32 @@ type playlistItem struct {
 	SpecialType int    `json:"specialType"`
 }
 
+// playlistDetailResponse is the /api/v6/playlist/detail response. Tracks is a
+// preview. TrackIDs lists every track in playlist order.
 type playlistDetailResponse struct {
-	Code   int `json:"code"`
-	Result struct {
-		Tracks []song `json:"tracks"`
-	} `json:"result"`
+	Code     int `json:"code"`
+	Playlist struct {
+		Tracks   []v6Song `json:"tracks"`
+		TrackIDs []struct {
+			ID int64 `json:"id"`
+		} `json:"trackIds"`
+	} `json:"playlist"`
+}
+
+type songDetailResponse struct {
+	Code  int    `json:"code"`
+	Songs []song `json:"songs"`
+}
+
+// v6Song is a song in the v6 format, which uses short JSON names. It has the
+// same fields as song, so song(v) converts it.
+type v6Song struct {
+	ID          int64    `json:"id"`
+	Name        string   `json:"name"`
+	DurationMS  int      `json:"dt"`
+	TrackNumber int      `json:"no"`
+	Artists     []artist `json:"ar"`
+	Album       album    `json:"al"`
 }
 
 type searchResponse struct {

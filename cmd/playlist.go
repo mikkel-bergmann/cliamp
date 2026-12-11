@@ -7,17 +7,26 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bjarneo/cliamp/external/local"
+	"github.com/bjarneo/cliamp/favorites"
+	"github.com/bjarneo/cliamp/history"
 	"github.com/bjarneo/cliamp/internal/sshurl"
-	"github.com/bjarneo/cliamp/player"
 	"github.com/bjarneo/cliamp/playlist"
 	"github.com/bjarneo/cliamp/resolve"
+)
+
+var (
+	probeTimeout           = 15 * time.Second
+	playlistFieldSanitizer = strings.NewReplacer("\r", "", "\n", "")
 )
 
 // PlaylistList prints all playlists with their track counts.
@@ -48,9 +57,11 @@ func PlaylistList() error {
 	return nil
 }
 
-// PlaylistCreate creates a new playlist from the given file and directory paths.
-// If sshHost is non-empty, remote paths are walked via SSH.
-func PlaylistCreate(name string, paths []string, sshHost string) error {
+// PlaylistCreate creates a new playlist. dirs are referenced as [[dir]] sources
+// (scanned at load time) instead of expanding their files; paths are expanded
+// into explicit [[track]] entries. If sshHost is non-empty, paths are walked
+// remotely via SSH and cannot be combined with dirs.
+func PlaylistCreate(name string, paths []string, sshHost string, dirs []string) error {
 	prov, err := newProvider()
 	if err != nil {
 		return err
@@ -59,7 +70,10 @@ func PlaylistCreate(name string, paths []string, sshHost string) error {
 	if prov.Exists(name) {
 		return fmt.Errorf("playlist %q already exists (use `add` to append)", name)
 	}
-	if len(paths) == 0 && sshHost == "" {
+	if sshHost != "" && len(dirs) > 0 {
+		return fmt.Errorf("--dir cannot be combined with --ssh (SSH playlists do not support directory sources)")
+	}
+	if len(paths) == 0 && sshHost == "" && len(dirs) == 0 {
 		if _, err := prov.CreatePlaylist(context.Background(), name); err != nil {
 			return fmt.Errorf("creating playlist: %w", err)
 		}
@@ -67,6 +81,21 @@ func PlaylistCreate(name string, paths []string, sshHost string) error {
 		return nil
 	}
 
+	// Directories-only creation needs no audio collection.
+	if len(paths) == 0 && sshHost == "" {
+		if err := prov.CreateDirPlaylist(name, dirs); err != nil {
+			return fmt.Errorf("creating playlist: %w", err)
+		}
+		if len(dirs) == 1 {
+			fmt.Printf("Created playlist %q referencing directory %s.\n", name, dirs[0])
+		} else {
+			fmt.Printf("Created playlist %q referencing %d directories.\n", name, len(dirs))
+		}
+		return nil
+	}
+
+	// Collect explicit audio paths before any mutation, so a failure (no audio
+	// found, invalid directory) leaves no partially-created playlist behind.
 	var audioPaths []string
 	if sshHost != "" {
 		remotePaths, err := sshFindAudio(sshHost, paths)
@@ -90,28 +119,46 @@ func PlaylistCreate(name string, paths []string, sshHost string) error {
 	for i, ap := range audioPaths {
 		if sshHost != "" {
 			tracks[i] = playlist.TrackFromFilename(ap)
-			tracks[i].Path = "ssh://" + sshHost + ap
+			trackURL, err := buildSSHURL(sshHost, ap)
+			if err != nil {
+				return fmt.Errorf("building ssh url for %q: %w", ap, err)
+			}
+			tracks[i].Path = trackURL
 		} else {
 			tracks[i] = playlist.TrackFromPath(ap)
 		}
 	}
 
 	albumAwareSort(tracks)
+	if len(dirs) > 0 {
+		if err := prov.CreateDirPlaylist(name, dirs); err != nil {
+			return fmt.Errorf("creating playlist: %w", err)
+		}
+	}
 	added, skipped, err := prov.AddTracks(name, tracks)
 	if err != nil {
 		return fmt.Errorf("writing playlist: %w", err)
 	}
 
+	if len(dirs) > 0 {
+		if skipped > 0 {
+			fmt.Printf("Created playlist %q with %d director%s and %d explicit track%s (%d duplicate skipped).\n", name, len(dirs), plural(len(dirs)), added, pluralS(added), skipped)
+		} else {
+			fmt.Printf("Created playlist %q with %d director%s and %d explicit track%s.\n", name, len(dirs), plural(len(dirs)), added, pluralS(added))
+		}
+		return nil
+	}
 	if skipped > 0 {
-		fmt.Printf("Created playlist %q with %d tracks (%d duplicate skipped).\n", name, added, skipped)
+		fmt.Printf("Created playlist %q with %d track%s (%d duplicate skipped).\n", name, added, pluralS(added), skipped)
 	} else {
-		fmt.Printf("Created playlist %q with %d tracks.\n", name, added)
+		fmt.Printf("Created playlist %q with %d track%s.\n", name, added, pluralS(added))
 	}
 	return nil
 }
 
-// PlaylistAdd appends tracks from the given paths to an existing playlist.
-func PlaylistAdd(name string, paths []string) error {
+// PlaylistAdd appends tracks from the given paths and/or directory sources to
+// an existing playlist.
+func PlaylistAdd(name string, paths []string, dirs []string) error {
 	prov, err := newProvider()
 	if err != nil {
 		return err
@@ -120,13 +167,38 @@ func PlaylistAdd(name string, paths []string) error {
 	if !prov.Exists(name) {
 		return fmt.Errorf("playlist %q not found", name)
 	}
-
-	audioPaths, err := collectLocalAudio(paths)
-	if err != nil {
-		return err
+	if len(paths) == 0 && len(dirs) == 0 {
+		return fmt.Errorf("no files or directories given")
 	}
+
+	// Resolve explicit audio paths before mutating anything.
+	var audioPaths []string
+	if len(paths) > 0 {
+		var err error
+		audioPaths, err = collectLocalAudio(paths)
+		if err != nil {
+			return err
+		}
+		if len(audioPaths) == 0 {
+			return fmt.Errorf("no audio files found in %s", strings.Join(paths, ", "))
+		}
+	}
+
+	// Validate and persist all directory sources in one atomic step.
+	addedDirs, err := prov.AddDirSources(name, dirs)
+	if err != nil {
+		return fmt.Errorf("adding directory sources: %w", err)
+	}
+
 	if len(audioPaths) == 0 {
-		return fmt.Errorf("no audio files found in %s", strings.Join(paths, ", "))
+		if len(addedDirs) == 0 {
+			fmt.Printf("No new directories added to %q (already present).\n", name)
+		} else if len(addedDirs) == 1 {
+			fmt.Printf("Added directory %q to %q.\n", addedDirs[0], name)
+		} else {
+			fmt.Printf("Added %d directories to %q.\n", len(addedDirs), name)
+		}
+		return nil
 	}
 
 	tracks := make([]playlist.Track, len(audioPaths))
@@ -140,12 +212,53 @@ func PlaylistAdd(name string, paths []string) error {
 		return fmt.Errorf("adding tracks: %w", err)
 	}
 
-	if skipped > 0 {
+	if len(addedDirs) > 0 {
+		fmt.Printf("Added %d director%s and %d tracks to %q.\n", len(addedDirs), plural(len(addedDirs)), added, name)
+	} else if skipped > 0 {
 		fmt.Printf("Added %d tracks to %q (%d duplicate skipped).\n", added, name, skipped)
 	} else {
 		fmt.Printf("Added %d tracks to %q.\n", added, name)
 	}
 	return nil
+}
+
+// PlaylistDirs lists the directory sources referenced by a playlist.
+func PlaylistDirs(name string) error {
+	prov, err := newProvider()
+	if err != nil {
+		return err
+	}
+	dirs, err := prov.DirSources(name)
+	if err != nil {
+		return fmt.Errorf("loading playlist %q: %w", name, err)
+	}
+	if len(dirs) == 0 {
+		fmt.Printf("Playlist %q has no directory sources.\n", name)
+		return nil
+	}
+	fmt.Printf("Directory sources for %q:\n", name)
+	for i, src := range dirs {
+		mode := "recursive"
+		if !src.Recursive {
+			mode = "non-recursive"
+		}
+		fmt.Printf("  %d. %s (%s)\n", i+1, src.Path, mode)
+	}
+	return nil
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return "y"
+	}
+	return "ies"
+}
+
+func pluralS(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
 }
 
 // PlaylistShow displays the tracks in a playlist. If jsonOutput is true,
@@ -263,30 +376,34 @@ func PlaylistDedupe(name string) error {
 	if err != nil {
 		return err
 	}
-	tracks, err := prov.Tracks(name)
-	if err != nil {
-		return fmt.Errorf("loading playlist %q: %w", name, err)
-	}
-	seen := make(map[string]struct{}, len(tracks))
-	kept := tracks[:0]
-	removed := 0
-	for _, t := range tracks {
-		if _, ok := seen[t.Path]; ok {
-			removed++
-			fmt.Printf("  removed duplicate: %s\n", t.Path)
-			continue
+	var removed []string
+	err = prov.UpdatePlaylist(name, func(tracks []playlist.Track) ([]playlist.Track, error) {
+		seen := make(map[string]struct{}, len(tracks))
+		kept := tracks[:0]
+		for _, t := range tracks {
+			if _, ok := seen[t.Path]; ok {
+				removed = append(removed, t.Path)
+				continue
+			}
+			seen[t.Path] = struct{}{}
+			kept = append(kept, t)
 		}
-		seen[t.Path] = struct{}{}
-		kept = append(kept, t)
+		if len(removed) == 0 {
+			return nil, playlist.ErrPlaylistUnchanged
+		}
+		return kept, nil
+	})
+	if err != nil {
+		return fmt.Errorf("deduplicating playlist %q: %w", name, err)
 	}
-	if removed == 0 {
+	if len(removed) == 0 {
 		fmt.Printf("No duplicates found in %q.\n", name)
 		return nil
 	}
-	if err := prov.SavePlaylist(name, kept); err != nil {
-		return fmt.Errorf("saving playlist %q: %w", name, err)
+	for _, path := range removed {
+		fmt.Printf("  removed duplicate: %s\n", path)
 	}
-	fmt.Printf("Removed %d duplicate tracks from %q.\n", removed, name)
+	fmt.Printf("Removed %d duplicate tracks from %q.\n", len(removed), name)
 	return nil
 }
 
@@ -296,21 +413,27 @@ func PlaylistSort(name, by string) error {
 	if err != nil {
 		return err
 	}
-	tracks, err := prov.Tracks(name)
+	var sortErr error
+	err = prov.UpdatePlaylist(name, func(tracks []playlist.Track) ([]playlist.Track, error) {
+		sortErr = sortTracks(tracks, by)
+		return tracks, sortErr
+	})
+	if sortErr != nil {
+		return sortErr
+	}
 	if err != nil {
-		return fmt.Errorf("loading playlist %q: %w", name, err)
-	}
-	if err := sortTracks(tracks, by); err != nil {
-		return err
-	}
-	if err := prov.SavePlaylist(name, tracks); err != nil {
-		return fmt.Errorf("saving playlist %q: %w", name, err)
+		return fmt.Errorf("sorting playlist %q: %w", name, err)
 	}
 	fmt.Printf("Sorted %q by %s.\n", name, normalizeSortKey(by))
+	if dirs, _ := prov.DirSources(name); len(dirs) > 0 {
+		fmt.Println("Note: directory-sourced tracks reload in directory scan order on the next load.")
+	}
 	return nil
 }
 
 // PlaylistDoctor reports missing local files and optionally prunes them.
+// fix prunes only playlist files. It reports a missing favorite and keeps
+// it, because Favorites is a virtual playlist.
 func PlaylistDoctor(name string, fix bool) error {
 	prov, err := newProvider()
 	if err != nil {
@@ -324,7 +447,7 @@ func PlaylistDoctor(name string, fix bool) error {
 		}
 		names = names[:0]
 		for _, pl := range lists {
-			if pl.Name != "Recently Played" {
+			if pl.Name != history.PlaylistName {
 				names = append(names, pl.Name)
 			}
 		}
@@ -336,21 +459,25 @@ func PlaylistDoctor(name string, fix bool) error {
 		if err != nil {
 			return fmt.Errorf("loading playlist %q: %w", plName, err)
 		}
-		kept := tracks[:0]
 		missing := 0
 		for _, t := range tracks {
 			if missingLocalFile(t) {
 				missing++
 				totalMissing++
 				fmt.Printf("  [%s] missing: %s\n", plName, t.Path)
-				if fix {
-					continue
-				}
 			}
-			kept = append(kept, t)
+		}
+		if fix && missing > 0 && plName == favorites.PlaylistName {
+			fmt.Println("Kept the missing favorites. To remove one, press f on it in the player or run cliamp playlist favorite Favorites --index N.")
+			continue
 		}
 		if fix && missing > 0 {
-			if err := prov.SavePlaylist(plName, kept); err != nil {
+			// Prune the tracks that are missing now, so a track that another
+			// writer added after the check above is kept.
+			err := prov.UpdatePlaylist(plName, func(tracks []playlist.Track) ([]playlist.Track, error) {
+				return slices.DeleteFunc(tracks, missingLocalFile), nil
+			})
+			if err != nil {
 				return fmt.Errorf("saving playlist %q: %w", plName, err)
 			}
 			fmt.Printf("Pruned %d missing tracks from %q.\n", missing, plName)
@@ -389,18 +516,29 @@ func PlaylistExport(name, format, output string) error {
 		if err != nil {
 			return fmt.Errorf("creating %q: %w", output, err)
 		}
-		defer f.Close()
 		w = f
 	}
 
+	var writeErr error
 	switch format {
 	case "m3u", "m3u8":
-		writeM3U(w, tracks)
+		writeErr = writeM3U(w, tracks)
 	case "pls":
-		writePLS(w, tracks)
+		writeErr = writePLS(w, tracks)
 	}
-	if output != "" {
+	if f != nil {
+		closeErr := f.Close()
+		if writeErr != nil {
+			return fmt.Errorf("writing %q: %w", output, writeErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("closing %q: %w", output, closeErr)
+		}
 		fmt.Printf("Exported %q to %s.\n", name, output)
+		return nil
+	}
+	if writeErr != nil {
+		return fmt.Errorf("writing playlist: %w", writeErr)
 	}
 	return nil
 }
@@ -429,70 +567,10 @@ func PlaylistImport(path, name string) error {
 	return nil
 }
 
-// PlaylistBookmark toggles the bookmark flag on a track by index.
-func PlaylistBookmark(name string, index int) error {
-	prov, err := newProvider()
-	if err != nil {
-		return err
-	}
-
-	if err := prov.SetBookmark(name, index-1); err != nil {
-		return fmt.Errorf("toggling bookmark: %w", err)
-	}
-
-	tracks, err := prov.Tracks(name)
-	if err != nil {
-		return err
-	}
-	if index-1 < 0 || index-1 >= len(tracks) {
-		return fmt.Errorf("track %d no longer exists in playlist (now has %d tracks)", index, len(tracks))
-	}
-	t := tracks[index-1]
-	if t.Bookmark {
-		fmt.Printf("★ %s\n", t.DisplayName())
-	} else {
-		fmt.Printf("☆ %s\n", t.DisplayName())
-	}
-	return nil
-}
-
-// PlaylistBookmarks lists all bookmarked tracks across all playlists.
-func PlaylistBookmarks() error {
-	prov, err := newProvider()
-	if err != nil {
-		return err
-	}
-
-	lists, err := prov.Playlists()
-	if err != nil {
-		return fmt.Errorf("listing playlists: %w", err)
-	}
-
-	total := 0
-	for _, pl := range lists {
-		tracks, err := prov.Tracks(pl.Name)
-		if err != nil {
-			continue
-		}
-		for i, t := range tracks {
-			if t.Bookmark {
-				fmt.Printf("  ★ [%s] %d. %s\n", pl.Name, i+1, t.DisplayName())
-				total++
-			}
-		}
-	}
-
-	if total == 0 {
-		fmt.Println("No bookmarks yet. Press f on a track to bookmark it.")
-	} else {
-		fmt.Printf("\n  %d bookmarks across %d playlists.\n", total, len(lists))
-	}
-	return nil
-}
-
-// PlaylistEnrich probes duration and derives album metadata for SSH tracks.
-func PlaylistEnrich(name string) error {
-	prov, err := newProvider()
+// PlaylistFavorite toggles the ♥ favorite of a track by index. The
+// "playlist bookmark" command is an alias of this command.
+func PlaylistFavorite(name string, index int) error {
+	prov, favs, err := newFavoritesProvider()
 	if err != nil {
 		return err
 	}
@@ -501,9 +579,93 @@ func PlaylistEnrich(name string) error {
 	if err != nil {
 		return fmt.Errorf("loading playlist %q: %w", name, err)
 	}
+	if index-1 < 0 || index-1 >= len(tracks) {
+		return fmt.Errorf("track index %d out of range (playlist has %d tracks)", index, len(tracks))
+	}
+	track := tracks[index-1]
 
-	updated := 0
+	favorite, err := favs.Toggle(track)
+	if err != nil {
+		return fmt.Errorf("toggling favorite: %w", err)
+	}
+	if favorite {
+		fmt.Printf("♥ %s\n", track.DisplayName())
+	} else {
+		fmt.Printf("Removed ♥ %s\n", track.DisplayName())
+	}
+	return nil
+}
+
+// PlaylistFavorites lists the ♥ favorites. The "playlist bookmarks" command
+// is an alias of this command.
+func PlaylistFavorites() error {
+	_, favs, err := newFavoritesProvider()
+	if err != nil {
+		return err
+	}
+
+	tracks, err := favs.Tracks()
+	if err != nil {
+		return fmt.Errorf("loading favorites: %w", err)
+	}
+	if len(tracks) == 0 {
+		fmt.Println("No favorites yet. Press f on a track to favorite it.")
+		return nil
+	}
 	for i, t := range tracks {
+		fmt.Printf("  ♥ %d. %s\n", i+1, t.DisplayName())
+	}
+	fmt.Printf("\n  %d favorites.\n", len(tracks))
+	return nil
+}
+
+// newFavoritesProvider returns the local provider and the favorites store
+// that it lists, after the one-time copy of old bookmarks into favorites.
+func newFavoritesProvider() (*local.Provider, *favorites.Store, error) {
+	favs := favorites.New()
+	prov, err := newProviderWith(favs)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := prov.MigrateBookmarks(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: %v\n", err)
+	}
+	return prov, favs, nil
+}
+
+// PlaylistEnrich probes duration and derives album metadata for SSH tracks.
+func PlaylistEnrich(name string, source string) error {
+	src := normalizeSortKey(source)
+	switch src {
+	case "path", "metadata":
+	default:
+		return fmt.Errorf("unsupported source key %q (use path or metadata)", source)
+	}
+
+	prov, err := newProvider()
+	if err != nil {
+		return err
+	}
+	// The save fails for a virtual playlist such as Favorites. Stop before
+	// the probes.
+	if !prov.CanAddToPlaylist(playlist.PlaylistInfo{ID: name}) {
+		return fmt.Errorf("enriching playlist %q: a virtual playlist cannot be modified", name)
+	}
+
+	tracks, err := prov.Tracks(name)
+	if err != nil {
+		return fmt.Errorf("loading playlist %q: %w", name, err)
+	}
+
+	// The probes can take long, so they run before the locked update. found
+	// holds each enriched track by path.
+	found := make(map[string]playlist.Track)
+	dirSourced := 0
+	for i, t := range tracks {
+		if t.DirSourced {
+			dirSourced++
+			continue
+		}
 		changed := false
 
 		if t.DurationSecs == 0 {
@@ -516,40 +678,89 @@ func PlaylistEnrich(name string) error {
 		}
 
 		if t.Album == "" {
-			if dir := albumFromPath(t.Path); dir != "" {
-				tracks[i].Album = dir
+			if src == "path" {
+				if dir := albumFromPath(t.Path); dir != "" {
+					tracks[i].Album = dir
+					changed = true
+				}
+			} else if src == "metadata" {
+				if album := probeAlbum(t.Path); album != "" {
+					tracks[i].Album = album
+					changed = true
+				}
+			}
+		}
+		if t.Year == 0 {
+			if year := probeYear(t.Path); year != 0 {
+				tracks[i].Year = year
 				changed = true
+				fmt.Fprintf(os.Stderr, "  %s: %d\n", t.DisplayName(), year)
 			}
 		}
 
 		if changed {
-			updated++
+			found[t.Path] = tracks[i]
 		}
 	}
 
+	updated := len(found)
 	if updated == 0 {
-		fmt.Println("All tracks already enriched.")
+		if dirSourced > 0 {
+			fmt.Println("All explicit tracks already enriched; directory-sourced tracks are read from their files at load time.")
+		} else {
+			fmt.Println("All tracks already enriched.")
+		}
 		return nil
 	}
 
-	if err := prov.SavePlaylist(name, tracks); err != nil {
+	// Fill only the fields that are still empty, so a change that another
+	// writer made during the probes is kept.
+	err = prov.UpdatePlaylist(name, func(current []playlist.Track) ([]playlist.Track, error) {
+		for i := range current {
+			e, ok := found[current[i].Path]
+			if !ok || current[i].DirSourced {
+				continue
+			}
+			if current[i].DurationSecs == 0 {
+				current[i].DurationSecs = e.DurationSecs
+			}
+			if current[i].Album == "" {
+				current[i].Album = e.Album
+			}
+			if current[i].Year == 0 {
+				current[i].Year = e.Year
+			}
+		}
+		return current, nil
+	})
+	if err != nil {
 		return fmt.Errorf("saving playlist %q: %w", name, err)
 	}
 
+	if dirSourced > 0 {
+		fmt.Printf("Enriched %d tracks in %q (%d directory-sourced tracks left to their files).\n", updated, name, dirSourced)
+		return nil
+	}
 	fmt.Printf("Enriched %d tracks in %q.\n", updated, name)
 	return nil
 }
 
-func probeRemoteDuration(host, remotePath string) int {
-	// Use ffprobe over SSH for cross-platform compatibility (works on Linux and macOS remotes).
-	probeCmd := fmt.Sprintf("ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 %s 2>/dev/null", shellQuote(remotePath))
-	cmd := exec.Command("ssh",
-		"-o", "BatchMode=yes",
-		"-o", "StrictHostKeyChecking=yes",
-		"-o", "ConnectTimeout=5",
-		host, probeCmd,
-	)
-	out, err := cmd.Output()
+// sshCommand returns an ssh command that runs remoteCmd on the host of parsed,
+// with the same options and port that playback uses.
+func sshCommand(parsed sshurl.Parsed, remoteCmd string) *exec.Cmd {
+	return exec.Command("ssh", append(parsed.SSHArgs(), remoteCmd)...)
+}
+
+func sshCommandContext(ctx context.Context, parsed sshurl.Parsed, remoteCmd string) *exec.Cmd {
+	return exec.CommandContext(ctx, "ssh", append(parsed.SSHArgs(), remoteCmd)...)
+}
+
+func probeRemoteDuration(parsed sshurl.Parsed) int {
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	// Pass -i before the remote path so ffprobe does not parse leading dashes as flags.
+	probeCmd := fmt.Sprintf("ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 -i %s 2>/dev/null", shellQuote(parsed.Path))
+	out, err := sshCommandContext(ctx, parsed, probeCmd).Output()
 	if err != nil {
 		return 0
 	}
@@ -562,12 +773,14 @@ func probeDuration(path string) int {
 		if err != nil {
 			return 0
 		}
-		return probeRemoteDuration(parsed.Host, parsed.Path)
+		return probeRemoteDuration(parsed)
 	}
 	if playlist.IsURL(path) || path == "" {
 		return 0
 	}
-	cmd := exec.Command("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path)
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", "-i", path)
 	out, err := cmd.Output()
 	if err != nil {
 		return 0
@@ -586,6 +799,16 @@ func parseProbeDuration(out []byte) int {
 		return 0
 	}
 	return int(dur)
+}
+
+func probeYear(path string) int {
+	t := playlist.TrackFromPath(path)
+	return t.Year
+}
+
+func probeAlbum(path string) string {
+	t := playlist.TrackFromPath(path)
+	return t.Album
 }
 
 func albumFromPath(path string) string {
@@ -615,7 +838,9 @@ func collectLocalAudio(paths []string) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("scanning %q: %w", p, err)
 		}
-		all = append(all, files...)
+		for _, f := range files {
+			all = append(all, strings.ReplaceAll(f, "\\", "/"))
+		}
 	}
 	return all, nil
 }
@@ -712,47 +937,104 @@ func missingLocalFile(t playlist.Track) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
-func writeM3U(w io.Writer, tracks []playlist.Track) {
-	fmt.Fprintln(w, "#EXTM3U")
+func sanitizePlaylistField(s string) string {
+	return playlistFieldSanitizer.Replace(s)
+}
+
+func writeM3U(w io.Writer, tracks []playlist.Track) error {
+	if _, err := fmt.Fprintln(w, "#EXTM3U"); err != nil {
+		return err
+	}
 	for _, t := range tracks {
-		title := t.DisplayName()
+		path := sanitizePlaylistField(t.Path)
+		title := sanitizePlaylistField(t.DisplayName())
 		if title == "" {
-			title = t.Path
+			title = path
 		}
 		duration := t.DurationSecs
 		if duration <= 0 {
 			duration = -1
 		}
-		fmt.Fprintf(w, "#EXTINF:%d,%s\n", duration, title)
-		fmt.Fprintln(w, t.Path)
+		if _, err := fmt.Fprintf(w, "#EXTINF:%d,%s\n", duration, title); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintln(w, path); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-func writePLS(w io.Writer, tracks []playlist.Track) {
-	fmt.Fprintln(w, "[playlist]")
+func writePLS(w io.Writer, tracks []playlist.Track) error {
+	if _, err := fmt.Fprintln(w, "[playlist]"); err != nil {
+		return err
+	}
 	for i, t := range tracks {
 		n := i + 1
-		fmt.Fprintf(w, "File%d=%s\n", n, t.Path)
-		if title := t.DisplayName(); title != "" {
-			fmt.Fprintf(w, "Title%d=%s\n", n, title)
+		path := sanitizePlaylistField(t.Path)
+		if _, err := fmt.Fprintf(w, "File%d=%s\n", n, path); err != nil {
+			return err
+		}
+		if title := sanitizePlaylistField(t.DisplayName()); title != "" {
+			if _, err := fmt.Fprintf(w, "Title%d=%s\n", n, title); err != nil {
+				return err
+			}
 		}
 		length := t.DurationSecs
 		if length <= 0 {
 			length = -1
 		}
-		fmt.Fprintf(w, "Length%d=%d\n", n, length)
+		if _, err := fmt.Fprintf(w, "Length%d=%d\n", n, length); err != nil {
+			return err
+		}
 	}
-	fmt.Fprintf(w, "NumberOfEntries=%d\nVersion=2\n", len(tracks))
+	_, err := fmt.Fprintf(w, "NumberOfEntries=%d\nVersion=2\n", len(tracks))
+	return err
 }
 
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
+// buildSSHURL builds a percent-encoded ssh:// URL from host and remotePath.
+func buildSSHURL(sshHost, remotePath string) (string, error) {
+	base, err := url.Parse("ssh://" + sshHost + "/")
+	if err != nil {
+		return "", err
+	}
+	u := url.URL{
+		Scheme: "ssh",
+		User:   base.User,
+		Host:   base.Host,
+		Path:   remotePath,
+	}
+	return u.String(), nil
+}
+
+// parseSSHHost reads a --ssh value such as nas, me@nas or nas:2222 with the
+// rules that playback uses for the ssh:// track paths built from it.
+func parseSSHHost(host string) (sshurl.Parsed, error) {
+	parsed, err := sshurl.Parse("ssh://" + host + "/")
+	if err != nil || parsed.Host == "" || parsed.Path != "/" {
+		return sshurl.Parsed{}, fmt.Errorf("invalid --ssh host %q: use host, user@host or host:port", host)
+	}
+	return parsed, nil
+}
+
 func sshFindAudio(host string, paths []string) ([]string, error) {
+	parsed, err := parseSSHHost(host)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range paths {
+		if p == "" || strings.HasPrefix(p, "-") || p == "!" || p == "(" || p == ")" {
+			return nil, fmt.Errorf("invalid remote path %q: path must not be empty or start with a find operator", p)
+		}
+	}
+
 	var nameArgs []string
 	first := true
-	for ext := range player.SupportedExts {
+	for _, ext := range playlist.AudioExtensions() {
 		if !first {
 			nameArgs = append(nameArgs, "-o")
 		}
@@ -765,9 +1047,7 @@ func sshFindAudio(host string, paths []string) ([]string, error) {
 		findCmd := fmt.Sprintf("find %s -type f \\( %s \\) | sort",
 			shellQuote(p), strings.Join(nameArgs, " "))
 
-		sshArgs := []string{"-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=5", host, findCmd}
-		cmd := exec.Command("ssh", sshArgs...)
-		out, err := cmd.Output()
+		out, err := sshCommand(parsed, findCmd).Output()
 		if err != nil {
 			return nil, fmt.Errorf("ssh find on %s:%s: %w", host, p, err)
 		}
@@ -784,10 +1064,20 @@ func sshFindAudio(host string, paths []string) ([]string, error) {
 	return allFiles, nil
 }
 
+// newProvider returns the local provider. It lists Favorites and Recently
+// Played from their stores, as the player does.
 func newProvider() (*local.Provider, error) {
-	p := local.New()
+	return newProviderWith(favorites.New())
+}
+
+// newProviderWith returns the local provider that lists favs as Favorites.
+func newProviderWith(favs *favorites.Store) (*local.Provider, error) {
+	p := local.New(favs, history.New())
 	if p == nil {
 		return nil, fmt.Errorf("failed to initialize local playlist provider")
+	}
+	if err := p.MigrateFavoritesFile(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 	}
 	return p, nil
 }

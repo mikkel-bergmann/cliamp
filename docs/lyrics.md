@@ -1,18 +1,26 @@
 # Lyrics
 
-Press `y` to show lyrics for the current track. For local files, cliamp uses embedded lyrics from the file tags first. If no embedded lyrics are present, lyrics are fetched from LRCLIB and NetEase Cloud Music.
+Press `y` to show lyrics for the current track. For a local file, cliamp first uses lyrics embedded in file tags. If the file has no embedded lyrics, cliamp reads an `.lrc` file next to it with the same name, such as `song.lrc` for `song.mp3`. If there is none either, cliamp fetches lyrics from LRCLIB and NetEase Cloud Music. That search needs the artist and title tags, so a file without them gets only its embedded lyrics or its `.lrc` file.
+
+For Spotify tracks, cliamp asks Spotify directly for synced lyrics first (requires being signed in to the Spotify provider); if that fails it falls back to the same lookup as every other source.
+
+The `lyrics` remote operation uses the same order, and the same artist and title as the overlay. For a radio stream, that is the current song from the stream title.
+
+When LRCLIB or NetEase fails and no step finds lyrics, cliamp shows the error, for example a network error, instead of "No lyrics found".
 
 ## Modes
 
-- **Synced lyrics**: for local files and Navidrome tracks, lyrics auto scroll and highlight the active line in time with playback.
-- **Scroll mode**: for streams and plain lyrics without timestamps, use `j`/`k` or arrow keys to scroll manually.
+- **Synced lyrics**: For any track whose playback position maps to song time, lyrics scroll automatically and highlight the active line during playback. That covers local files and provider tracks such as Navidrome, Spotify, and Qobuz, plus YouTube/yt-dlp tracks with a known duration. If the highlight is consistently early or late (some Spotify and Musixmatch tracks are offset from the audio master), nudge the timing with `[`/`]` while the lyrics overlay shows timestamped lines; the offset is saved to `lyrics_offset_ms` in your config and applies to all synced sources.
+- **Scroll mode**: For plain lyrics without timestamps, live radio (ICY), and YouTube Live, use `j`/`k` or the arrow keys to scroll manually. Live streams use this mode even with timestamped lyrics and station metadata, because their playback position is not relative to the song.
 
-Embedded LRC lyrics keep their timestamps. Embedded plain text lyrics are shown in scroll mode.
+cliamp keeps timestamps in embedded LRC lyrics and in `.lrc` files. It shows plain-text lyrics from either in scroll mode.
 
 ## Streams
 
-Lyrics auto update when the ICY metadata changes (e.g., internet radio station transitions).
+cliamp updates lyrics when ICY metadata changes, for example when an internet radio station changes tracks.
+
+A remote song without an artist tag, such as an M3U playlist entry titled "Artist - Song", is looked up as that artist and song. Live streams keep their title as it is, since it usually names the station.
 
 ## YouTube and SoundCloud
 
-Titles like "Artist - Song (Official Video)" are parsed to build better search queries.
+cliamp parses titles such as "Artist - Song (Official Video)" to build search queries.

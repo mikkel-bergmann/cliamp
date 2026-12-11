@@ -2,30 +2,84 @@
 package model
 
 import (
+	"context"
+	"sync/atomic"
 	"time"
 
+	"github.com/bjarneo/cliamp/external/radio"
+	"github.com/bjarneo/cliamp/favorites"
 	"github.com/bjarneo/cliamp/history"
 	"github.com/bjarneo/cliamp/internal/playback"
 	"github.com/bjarneo/cliamp/luaplugin"
 	"github.com/bjarneo/cliamp/player"
 	"github.com/bjarneo/cliamp/playlist"
+	"github.com/bjarneo/cliamp/provider"
 	"github.com/bjarneo/cliamp/theme"
 	"github.com/bjarneo/cliamp/ui"
 )
 
-// ConfigSaver persists individual config key-value pairs.
+// ConfigSaver persists top-level config keys with typed values.
 // Satisfied by config.SaveFunc (the default) or a test stub.
 type ConfigSaver interface {
-	Save(key, value string) error
+	SaveString(key, value string) error
+	SaveBool(key string, value bool) error
+	SaveFloat(key string, value float64, prec int) error
+	SaveFloats(key string, values []float64) error
+}
+
+// ResumeSaver persists the active track, timeline position, and source context.
+type ResumeSaver func(track playlist.Track, positionSec int, context []playlist.Track, contextIndex int)
+
+// The saveConfig* helpers persist a top-level config key and show a write
+// failure in the status line. They return the error, so an IPC job can fail
+// too. They do nothing when no saver is wired, so tests can change settings
+// without touching the config file.
+
+func (m *Model) saveConfigString(key, value string) error {
+	if m.configSaver == nil {
+		return nil
+	}
+	return m.reportConfigSave(m.configSaver.SaveString(key, value))
+}
+
+func (m *Model) saveConfigBool(key string, value bool) error {
+	if m.configSaver == nil {
+		return nil
+	}
+	return m.reportConfigSave(m.configSaver.SaveBool(key, value))
+}
+
+func (m *Model) saveConfigFloat(key string, value float64, prec int) error {
+	if m.configSaver == nil {
+		return nil
+	}
+	return m.reportConfigSave(m.configSaver.SaveFloat(key, value, prec))
+}
+
+func (m *Model) saveConfigFloats(key string, values []float64) error {
+	if m.configSaver == nil {
+		return nil
+	}
+	return m.reportConfigSave(m.configSaver.SaveFloats(key, values))
+}
+
+func (m *Model) reportConfigSave(err error) error {
+	if err != nil {
+		m.status.Errorf(statusTTLDefault, "Config save failed: %s", err)
+	}
+	return err
 }
 
 type focusArea int
 
 const (
 	focusPlaylist focusArea = iota
-	focusEQ
-	focusSpeed
 	focusProvPill
+	focusVolume
+	focusEQ
+	focusShuffle
+	focusRepeat
+	focusSpeed
 	focusSearch
 	focusProvider
 	focusNetSearch
@@ -35,8 +89,14 @@ func (f focusArea) label() string {
 	switch f {
 	case focusPlaylist:
 		return "Playlist"
+	case focusVolume:
+		return "Volume"
 	case focusEQ:
 		return "Equalizer"
+	case focusShuffle:
+		return "Shuffle"
+	case focusRepeat:
+		return "Repeat"
 	case focusSpeed:
 		return "Speed"
 	case focusProvPill:
@@ -52,6 +112,82 @@ func (f focusArea) label() string {
 	}
 }
 
+// mainFocusAreas returns only controls rendered in the current density tier.
+// Secondary screens own their input independently, so this applies to the
+// main playback screen and the provider playlist pane.
+func (m Model) mainFocusAreas() []focusArea {
+	areas := []focusArea{focusPlaylist}
+	if m.simplified || m.layout.tier == layoutMinimal || m.layout.tier == layoutTooSmall {
+		return areas
+	}
+	if m.layout.twoColumn {
+		rows := m.effectivePlaylistVisible()
+		return append(areas, m.settingsPaneFocusAreas(rows-m.metadataPaneRows(rows))...)
+	}
+	if len(m.providers) > 1 {
+		areas = append(areas, focusProvPill)
+	}
+	areas = append(areas, focusVolume)
+	// The closed pane keeps source/volume and the playlist mode badges, but
+	// draws no EQ or speed readout. Both stay reachable by their global keys.
+	if !m.layout.closedSettings {
+		areas = append(areas, focusEQ)
+	}
+	if m.playlist != nil {
+		for _, area := range []focusArea{focusShuffle, focusRepeat} {
+			if m.playbackHeaderBadgeFits(area) {
+				areas = append(areas, area)
+			}
+		}
+	}
+	if !m.layout.closedSettings {
+		areas = append(areas, focusSpeed)
+	}
+	return areas
+}
+
+func (m Model) mainFocusAllowed(focus focusArea) bool {
+	for _, area := range m.mainFocusAreas() {
+		if area == focus {
+			return true
+		}
+	}
+	return false
+}
+
+func (m Model) nextMainFocus(current focusArea) focusArea {
+	areas := m.mainFocusAreas()
+	for i, area := range areas {
+		if area == current {
+			return areas[(i+1)%len(areas)]
+		}
+	}
+	return areas[0]
+}
+
+func (m Model) previousMainFocus(current focusArea) focusArea {
+	areas := m.mainFocusAreas()
+	for i, area := range areas {
+		if area == current {
+			return areas[(i+len(areas)-1)%len(areas)]
+		}
+	}
+	return areas[0]
+}
+
+// normalizeMainFocus clears a focus restored from a wider terminal when its
+// control is not rendered at the current size.
+func (m *Model) normalizeMainFocus() {
+	for _, focus := range []*focusArea{&m.focus, &m.prevFocus} {
+		switch *focus {
+		case focusProvPill, focusVolume, focusEQ, focusShuffle, focusRepeat, focusSpeed:
+			if !m.mainFocusAllowed(*focus) {
+				*focus = focusPlaylist
+			}
+		}
+	}
+}
+
 type topLevelScreen int
 
 const (
@@ -64,26 +200,66 @@ const (
 	screenFileBrowser
 	screenNavBrowser
 	screenPlaylistManager
-	screenSpotSearch
+	screenSearchOverlay
 	screenQueue
+	screenSubs
 	screenInfo
 	screenSearch
 	screenNetSearch
 	screenURLInput
 	screenLyrics
 	screenJump
+	screenAuthCode
+	// screenFullVisualizer stays last. TestOverlayStackOrder checks that
+	// overlayStack holds each screen up to it.
 	screenFullVisualizer
 )
 
-func (s topLevelScreen) hidesVisualizer() bool {
-	// Every overlay now renders inline in the playlist region while the
-	// now-playing, visualizer, and controls chrome stays visible above it, so
-	// the visualizer is never fully hidden.
-	return false
+func (s topLevelScreen) label() string {
+	switch s {
+	case screenKeymap:
+		return "Keys"
+	case screenThemePicker:
+		return "Themes"
+	case screenVisPicker:
+		return "Visualizers"
+	case screenDevicePicker:
+		return "Audio Device"
+	case screenPlaylistPicker:
+		return "Save to Playlist"
+	case screenFileBrowser:
+		return "Files"
+	case screenNavBrowser:
+		return "Browse"
+	case screenPlaylistManager:
+		return "Playlist"
+	case screenSearchOverlay, screenNetSearch:
+		return "Search"
+	case screenQueue:
+		return "Queue"
+	case screenSubs:
+		return "Subscriptions"
+	case screenInfo:
+		return "Track Info"
+	case screenSearch:
+		return "Filter"
+	case screenURLInput:
+		return "Load URL"
+	case screenLyrics:
+		return "Lyrics"
+	case screenJump:
+		return "Jump to Time"
+	case screenAuthCode:
+		return "Sign In"
+	case screenFullVisualizer:
+		return "Visualizer"
+	default:
+		return ""
+	}
 }
 
 // maxPlVisible caps the playlist at a readable height even on tall terminals.
-// maxPlExpandVisible is the higher cap used when the user expands with 'x'.
+// maxPlExpandVisible is the higher cap used by content-first list screens.
 const (
 	maxPlVisible       = 12
 	maxPlExpandVisible = 24
@@ -94,6 +270,7 @@ type plMgrScreenType int
 const (
 	plMgrScreenList plMgrScreenType = iota
 	plMgrScreenTracks
+	plMgrScreenDirs
 	plMgrScreenNewName
 	plMgrScreenRename
 )
@@ -106,6 +283,7 @@ const (
 	navBrowseModeByAlbum                                // paginated album list → track list
 	navBrowseModeByArtist                               // artist list → track list (album-separated)
 	navBrowseModeByArtistAlbum                          // artist list → album list → track list
+	navBrowseModeByGenre                                // genre list → latest/popular → track list
 )
 
 // navBrowseScreenType identifies which screen within the active browse mode is shown.
@@ -116,13 +294,6 @@ const (
 	navBrowseScreenAlbums                            // artist's albums (ArtistAlbum mode only)
 	navBrowseScreenTracks                            // final song list in any mode
 )
-
-// ProviderEntry pairs a display name with a key and provider implementation.
-type ProviderEntry struct {
-	Key      string            // config key: "radio", "navidrome", "spotify"
-	Name     string            // display name: "Radio", "Navidrome", "Spotify"
-	Provider playlist.Provider // nil if not configured
-}
 
 // statusTTL* constants define how long a status message is shown.
 const (
@@ -135,6 +306,24 @@ const (
 
 // Model is the Bubbletea model for the CLIAMP TUI.
 type Model struct {
+	// panes is the runtime layout plugins add panes to. Nil means builtin only.
+	panes              *ui.PaneSet
+	paneCache          *paneCache
+	luaSelect          *luaSelectState
+	artRef             *artRef
+	slotVis            *slotVisualizers
+	lastPrunedPaneGen  uint64
+	panePruned         bool
+	helpCache          *helpRenderCache
+	playlistCache      *playlistRenderCache
+	settingsCache      *settingsRenderCache
+	titleCache         *titleRenderCache
+	bodyCache          *bodyRenderCache
+	visTick            *visTickScratch
+	downloadsDirectory string
+	// audioDevice names the output device that the last device switch or
+	// list reported. The runtime snapshot shows it.
+	audioDevice string
 	// Core playback
 	player        player.Engine
 	playlist      *playlist.Playlist
@@ -144,8 +333,16 @@ type Model struct {
 	pausedAt      time.Time
 
 	// Primed Nj seek: digit sets pct, next `j` completes.
-	pendingSeekActive bool
-	pendingSeekPct    int
+	pendingSeekActive    bool
+	pendingSeekPct       int
+	pendingSeekExpiresAt time.Time
+
+	// Primed rating chord: `*` followed by 0..5 rates the selected track.
+	pendingRatingActive    bool
+	pendingRatingExpiresAt time.Time
+	ratingSync             *favorites.SyncQueue
+	ratingRequest          uint64
+	ratingLatest           map[string]uint64
 
 	// UI navigation
 	focus           focusArea
@@ -154,26 +351,31 @@ type Model struct {
 	plCursor        int       // selected playlist item
 	plScroll        int       // scroll offset for playlist view
 	plVisible       int       // desired max visible playlist lines
-	titleOff        int       // scroll offset for long track titles
+	titleOff        int       // scroll offset for the now-playing marquee
 	titleLastScroll time.Time // last time the title scrolled
 	err             error
 	quitting        bool
 	width           int
 	height          int
+	layout          frameLayout
+	layoutKey       layoutInputs
+	layoutValid     bool
+	clockFresh      bool
+	textInput       textEditor
+	layoutText      string // what the layout typed for the key physicalKey rewrote, while it is handled
+	layoutKeysOff   bool   // the terminal can't send the typed text with key positions; see handleKeyboardEnhancements
+	playlistUndo    playlistUndo
 
 	// Provider state
-	provider      playlist.Provider
-	localProvider playlist.Provider // local playlist provider for file-based playlist management (always available)
-	providerLists []playlist.PlaylistInfo
-	provCursor    int
-	provScroll    int
-	provLoading   bool
-	provSignIn    bool            // true when provider needs interactive sign-in
-	provAuthURL   string          // OAuth URL to display while interactive auth is in flight
-	providers     []ProviderEntry // all available providers
-	provPillIdx   int             // selected pill index
-	eqPresetIdx   int             // -1 = custom, 0+ = index into eqPresets
-	eqCustomLabel string          // non-empty = plugin-defined preset label (shown instead of "Custom")
+	provider                playlist.Provider
+	localProvider           playlist.Provider // local playlist provider for file-based playlist management (always available)
+	provPane                providerPane
+	openDefaultProviderOnce bool             // open the provider's preferred hierarchy after Init
+	providers               []provider.Entry // all available providers
+	provPillIdx             int              // selected pill index
+	eqPresetIdx             int              // -1 = custom, 0+ = index into eqPresets
+	eqCustomLabel           string           // non-empty = plugin-defined preset label (shown instead of "Custom")
+	eqCustomBands           [eqBandCount]float64
 
 	// Overlay / feature state (see state.go for struct definitions)
 	search         searchState
@@ -185,9 +387,10 @@ type Model struct {
 	lyrics         lyricsState
 	keymap         keymapOverlay
 	queue          queueOverlay
+	subs           subsOverlay
 	plManager      plManagerState
 	plPicker       playlistPickerState
-	spotSearch     spotSearchState
+	searchOverlay  searchOverlayState
 	fileBrowser    fileBrowserState
 	navBrowser     navBrowserState
 	catalogBatch   catalogBatchState
@@ -197,22 +400,41 @@ type Model struct {
 	status         statusMsg
 	logLines       []logLine
 	network        networkStats
+	requests       requestState
 	speedSaveAfter time.Duration
+	eqSaveAfter    time.Duration
 	termTitle      terminalTitleState
 
-	// Jump to time mode
-	jumping   bool
-	jumpInput string
+	jump     jumpState
+	urlInput urlInputState
 
-	// URL input mode (load playlist/stream URL at runtime)
-	urlInputting bool
-	urlInput     string
+	authCode authCodeState
 
 	// Async feed/M3U URL resolution
 	pendingURLs []string
 	feedLoading bool
+	// feedRequest is the queue request of the latest feed resolve. Only its
+	// answer clears feedLoading, so a stale answer leaves a newer resolve
+	// marked as loading.
+	feedRequest uint64
 
-	visVolumeLinked bool // when true, samples are scaled by volume gain before FFT
+	// ytdlArtistCancel stops the uploader lookup of the playing track. The
+	// next track start calls it, so a fast skip ends the yt-dlp process.
+	ytdlArtistCancel context.CancelFunc
+	// lyricsCancel stops the active lyrics lookup.
+	lyricsCancel *cancelSlot
+	// navCancel stops the active provider browser batch load.
+	navCancel *cancelSlot
+	// ipcProviderLoadGen tracks the latest IPC provider load request.
+	ipcProviderLoadGen uint64
+
+	spinnerTicking bool // a spinnerTickMsg is pending
+
+	visVolumeLinked bool // when true, visualizer samples are scaled by volume gain
+	visRows         int  // configured visualizer height at the full tier; 0 uses ui.DefaultVisRows
+	paddingH        int  // configured frame padding left and right; used when paddingSet
+	paddingV        int  // configured frame padding above and below; used when paddingSet
+	paddingSet      bool // false uses defaultPaddingH and defaultPaddingV
 
 	// Async stream buffering (true while HTTP connect is in progress)
 	buffering   bool
@@ -225,35 +447,89 @@ type Model struct {
 		secs int
 	}
 
-	loadedPlaylist string // name of the currently loaded local playlist (for resume)
+	// playbackContext is the complete list the active track was chosen from,
+	// such as every track in an album opened through provider navigation.
+	playbackContext      []playlist.Track
+	playbackContextIndex int
+	resumeSaver          ResumeSaver
+	lastResumeSave       time.Time
+
+	lastProgressReport time.Time // last interim provider progress report
+
+	onTrackStart func(playlist.Track) bool // runs at each track start until it returns true
+
+	// loadedPlaylist names the saved local list that the queue mirrors, for
+	// resume. When it is set, the ♥ rule treats station rows as tracks.
+	// Write-backs read writableLoadedPlaylist, which excludes Favorites.
+	loadedPlaylist string
+
+	// playlistSource names the provider list that an IPC load put in the
+	// queue, as key:id or key:album:id, when loadedPlaylist is empty. Only
+	// the runtime snapshot reads it.
+	playlistSource string
 
 	// activeProviderPlaylistID is the ID of the most recently loaded playlist
 	// from a non-local provider (Spotify, Navidrome, …). Used to highlight that
 	// row in the provider browser. Empty when no provider playlist is active.
 	activeProviderPlaylistID string
 
+	// radioListeners holds live listener counts per cliamp radio channel slug.
+	// Nil means unknown: the fetch never ran or failed, and rows show no
+	// counts rather than zero. radioListenersAt stamps the last fetch so a
+	// failed fetch backs off instead of retrying on every pane load.
+	radioListeners   map[string]int
+	radioListenersAt time.Time
+
 	// exitResume holds the playback state captured just before player.Close()
 	// so ResumeState() can read it after the player is shut down.
 	exitResume struct {
-		path     string
-		secs     int
-		playlist string
+		path         string
+		secs         int
+		playlist     string
+		context      []playlist.Track
+		contextIndex int
 	}
 
 	// preloading is true while a preloadStreamCmd goroutine is in-flight.
 	preloading bool
+	// preloadFor is the path of the armed or in-flight preload.
+	preloadFor string
+	// preloadFailed is the path of a track whose preload failed. It is not
+	// retried until a new track starts.
+	preloadFailed string
 
-	// Live stream title from ICY metadata (e.g., "Artist - Song")
+	// Live stream title from ICY metadata or the metadata resolver
+	// (e.g., "Artist - Song")
 	streamTitle string
+	// pluginStreamTitle is a title override set by a Lua plugin via
+	// cliamp.player.set_stream_title. It takes precedence over streamTitle
+	// when set. Inline ICY metadata ends it, as does the track ending.
+	pluginStreamTitle string
 
 	// playingTrack is the track currently owned by the audio engine. It can differ
 	// from playlist.Current() after browsing loads a new provider playlist while
 	// the old track keeps playing.
 	playingTrack       playlist.Track
 	playingTrackActive bool
-	playbackDetached   bool
+	// playingTrackStarted is set once the engine has started playingTrack and
+	// track.change has fired. It stays false while a stream buffers or after a
+	// start failed, so those never count as a finished track.
+	playingTrackStarted bool
+	// playingTrackLeft is set once leaveTrack has reported playingTrack, so
+	// a stop or a start that follows does not report it again.
+	playingTrackLeft bool
+	playbackDetached bool
+	// playingProvider names the provider that was active when the playing
+	// track started, so a label for it stays right after the listener
+	// switches providers while it keeps playing.
+	playingProvider string
 
-	notifier playback.Notifier
+	// artworkCache holds the last resolved non-empty cover URL for the active track.
+	artworkCache *artworkCache
+	notifier     playback.Notifier
+	// notice is the playback state that the notifier and the playback.state
+	// plugin event got last. Update keeps it in the Model that it returns.
+	notice playbackNotice
 
 	// Lua plugin manager (nil if no plugins loaded)
 	luaMgr *luaplugin.Manager
@@ -263,8 +539,38 @@ type Model struct {
 	// snapshot survives Update's value-receiver copy.
 	pluginEmit *pluginEmitState
 
-	// History recorder (nil if config dir unavailable; safe to call when nil)
+	// pluginState holds the state that Lua plugins read. It is nil when no
+	// plugin is loaded. See publishPluginState.
+	pluginState *atomic.Pointer[PluginState]
+
+	// ipcRuntime publishes GUI-facing runtime snapshots from the Update owner.
+	// It is shared by value-receiver copies of Model.
+	ipcRuntime *ipcRuntimeState
+
+	// historyStore records Recently Played. It is nil when the config
+	// directory is unavailable. buildProviders in package main shares it with
+	// the local provider.
 	historyStore *history.Store
+
+	// favStore holds the ♥ favorites. It is nil when the config directory is
+	// unavailable. buildProviders in package main shares it with the local
+	// provider, which lists it as the Favorites playlist.
+	favStore *favorites.Store
+	// favSync orders the calls that copy favorite changes to providers. It
+	// is created on first use and shared across Model value copies.
+	favSync *favorites.SyncQueue
+	// reports orders the now-playing, progress and scrobble reports to
+	// providers. It is shared across Model value copies.
+	reports *reportQueue
+
+	// Local station favorites. A directory radio station row shows these
+	// instead of the track favorites in favSet.
+	radioFavorites *radio.Favorites
+
+	// favSet is a cached set of favorited paths for O(1) lookup during
+	// rendering. Refreshed on init and after every toggle.
+	favSet map[string]struct{}
+	favGen uint64
 
 	// initialDir is the starting path for the file browser ('o' key).
 	initialDir string
@@ -273,11 +579,14 @@ type Model struct {
 	themes   []theme.Theme
 	themeIdx int
 
-	// Track info overlay (metadata details)
-	showInfo bool
+	info infoOverlay
 
 	showAlbumHeaders bool
 	headerManual     bool
+	// tracksPaging is true while a progressive track load still has pages in
+	// flight. Each page remixes the upcoming order, so preloading is held off
+	// until the order settles. A frontier-EOF deferral would use this too.
+	tracksPaging bool
 	// Running counters for the cohesion heuristic so Add can update header
 	// visibility in O(k) instead of walking the whole playlist on each call.
 	headerLastAlbum string
@@ -290,71 +599,55 @@ type Model struct {
 	// Full-screen visualizer mode (Shift+V)
 	fullVis bool
 
-	autoPlay       bool // start playing immediately on launch
-	lowPower       bool // lower UI/render cadences in low-power mode
-	compact        bool // compact mode: cap frame width at 80 columns
-	heightExpanded bool // tracks whether manual 'x' expansion is active
+	autoPlay       bool   // start playing immediately on launch
+	welcomePath    string // first-launch welcome track: plays once, then stops
+	lowPower       bool   // lower UI/render cadences in low-power mode
+	headless       bool   // no screen: cliamp --daemon runs without a renderer
+	simplified     bool   // simplified playback view: track summary and time strip
+	hideTrackInfo  bool   // full-screen visualizer: show the source instead of the track
+	pureVis        bool   // full-screen visualizer: draw only the visualizer, edge to edge (key f)
+	hideHelpBar    bool   // hide the key-binding hint bar above the status line
+	hideSettings   bool   // close the two-column settings pane beside the playlist
+	keepSearchOpen bool   // keep the Ctrl+F results open after q or a
+	showMetadata   bool   // expand highlighted-track metadata below settings
+	heightExpanded bool   // tracks whether manual 'x' expansion is active
 
 	// Cached per-tick to avoid repeated speaker.Lock() calls in View().
-	cachedPos  time.Duration
-	cachedDur  time.Duration
-	lastTickAt time.Time // wall time of previous tickMsg; used for tick delta
+	cachedPos       time.Duration
+	cachedDur       time.Duration
+	cachedSeekable  bool
+	cachedStreamErr error
+	lastTickAt      time.Time // wall time of previous tickMsg; used for tick delta
 
-	// Cached height of the fixed chrome (title, track info, time, seek bar,
-	// controls, provider pill, playlist header, help, bottom status, no
-	// transient footer). Reused to avoid rendering all chrome sections twice
-	// per View() call. The measurement in effectivePlaylistVisible() uses
-	// this cache instead of a full render pass.
-	chromeHeight int
-	chromeOK     bool
 }
 
+// activeScreen returns the screen of the top open overlay, or screenMain.
 func (m Model) activeScreen() topLevelScreen {
-	switch {
-	case m.keymap.visible:
-		return screenKeymap
-	case m.themePicker.visible:
-		return screenThemePicker
-	case m.visPicker.visible:
-		return screenVisPicker
-	case m.devicePicker.visible:
-		return screenDevicePicker
-	case m.plPicker.visible:
-		return screenPlaylistPicker
-	case m.fileBrowser.visible:
-		return screenFileBrowser
-	case m.navBrowser.visible:
-		return screenNavBrowser
-	case m.plManager.visible:
-		return screenPlaylistManager
-	case m.spotSearch.visible:
-		return screenSpotSearch
-	case m.queue.visible:
-		return screenQueue
-	case m.showInfo:
-		return screenInfo
-	case m.search.active:
-		return screenSearch
-	case m.netSearch.active:
-		return screenNetSearch
-	case m.urlInputting:
-		return screenURLInput
-	case m.lyrics.visible:
-		return screenLyrics
-	case m.jumping:
-		return screenJump
-	case m.fullVis:
-		return screenFullVisualizer
-	default:
-		return screenMain
+	if spec, ok := m.topOverlay(); ok {
+		return spec.screen
 	}
+	return screenMain
 }
 
-// isOverlayActive reports whether an overlay suppresses the live main view.
-// Overlays now render inline over the live view (see hidesVisualizer), so this
-// is always false; it is kept as the single seam the tick loop gates on.
-func (m Model) isOverlayActive() bool {
-	return false
+// usesContentFirstLayout gives list-heavy tasks more room while preserving a
+// compact now-playing summary. The top overlay decides, as it decides the
+// keys and the render. With no overlay, the provider pane is content-first.
+func (m Model) usesContentFirstLayout() bool {
+	screen := m.activeScreen()
+	if screen == screenMain {
+		return m.focus == focusProvider
+	}
+	return m.overlayContentFirst(screen)
+}
+
+// usesSimplifiedLayout applies the sparse playback chrome only to the main
+// playlist view. Provider browsing and overlays retain their normal space.
+func (m Model) usesSimplifiedLayout() bool {
+	return m.simplified && m.activeScreen() == screenMain && m.focus != focusProvider
+}
+
+func (m Model) visualizerDisabled() bool {
+	return m.vis == nil || m.vis.Mode == ui.VisNone
 }
 
 func (m Model) isPlaying() bool {

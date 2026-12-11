@@ -2,12 +2,9 @@
 package playlist
 
 import (
+	"maps"
 	"math/rand"
-	"net/url"
-	pathpkg "path"
-	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 )
 
@@ -31,288 +28,52 @@ func (r RepeatMode) String() string {
 	}
 }
 
-// Track represents a single audio file or HTTP stream.
-type Track struct {
-	Path         string
-	Title        string
-	Artist       string
-	Album        string
-	Genre        string
-	Year         int
-	TrackNumber  int
-	Stream       bool // true for HTTP/HTTPS URLs
-	Realtime     bool // true for real-time/live streams (e.g. radio)
-	Feed         bool // true for RSS/podcast feed URLs (resolved before playback)
-	DurationSecs int  // known duration in seconds (0 = unknown)
-	Bookmark     bool // user-bookmarked track
-
-	Unplayable bool // true when the track is known not playable in the current playback context
-
-	EmbeddedLyrics string // embedded lyrics from local file tags, when present
-	AlbumArtURL    string // file:// URL for cached embedded album art, when present
-
-	// ProviderMeta holds provider-specific key-value pairs.
-	// Keys are namespaced by provider, e.g. "navidrome.id", "jellyfin.id".
-	ProviderMeta map[string]string
-}
-
-// Meta returns the value for a provider-specific metadata key, or "" if unset.
-func (t Track) Meta(key string) string {
-	if t.ProviderMeta == nil {
-		return ""
-	}
-	return t.ProviderMeta[key]
-}
-
-// TotalDurationSecs sums DurationSecs across a slice of tracks, skipping
-// entries with unknown duration (zero).
-func TotalDurationSecs(tracks []Track) int {
-	total := 0
-	for _, t := range tracks {
-		if t.DurationSecs > 0 {
-			total += t.DurationSecs
-		}
-	}
-	return total
-}
-
-// IsURL reports whether path is an HTTP or HTTPS URL, or a yt-dlp search protocol string.
-func IsURL(path string) bool {
-	return strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") ||
-		IsYTSearch(path)
-}
-
-// IsYTSearch reports whether path is a yt-dlp search expression
-// (ytsearch:, ytsearchN:, scsearch:, scsearchN:).
-func IsYTSearch(path string) bool {
-	return matchSearchPrefix(path, "ytsearch") || matchSearchPrefix(path, "scsearch")
-}
-
-func matchSearchPrefix(path, name string) bool {
-	if !strings.HasPrefix(path, name) {
-		return false
-	}
-	rest := path[len(name):]
-	colon := strings.IndexByte(rest, ':')
-	if colon < 0 {
-		return false
-	}
-	for _, c := range rest[:colon] {
-		if c < '0' || c > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-// IsM3U reports whether the path points to an M3U playlist file (URL or local).
-func IsM3U(path string) bool {
-	if IsURL(path) {
-		u, err := url.Parse(path)
-		if err != nil {
-			return false
-		}
-		ext := strings.ToLower(pathpkg.Ext(u.Path))
-		return ext == ".m3u" || ext == ".m3u8"
-	}
-	ext := strings.ToLower(filepath.Ext(path))
-	return ext == ".m3u" || ext == ".m3u8"
-}
-
-// IsLocalM3U reports whether the path is a local (non-URL) M3U file.
-func IsLocalM3U(path string) bool {
-	return !IsURL(path) && IsM3U(path)
-}
-
-// IsPLS reports whether the path points to a PLS playlist file (URL or local).
-func IsPLS(path string) bool {
-	if IsURL(path) {
-		u, err := url.Parse(path)
-		if err != nil {
-			return false
-		}
-		return strings.ToLower(pathpkg.Ext(u.Path)) == ".pls"
-	}
-	return strings.ToLower(filepath.Ext(path)) == ".pls"
-}
-
-// IsLocalPLS reports whether the path is a local (non-URL) PLS file.
-func IsLocalPLS(path string) bool {
-	return !IsURL(path) && IsPLS(path)
-}
-
-// IsYouTubeURL reports whether the URL points to YouTube (youtube.com or youtu.be).
-// YouTube Music (music.youtube.com) is excluded — use IsYouTubeMusicURL for that.
-func IsYouTubeURL(path string) bool {
-	if !IsURL(path) {
-		return false
-	}
-	// ytsearch: protocols are handled by yt-dlp, not the native YouTube client.
-	if IsYTSearch(path) {
-		return false
-	}
-	u, err := url.Parse(path)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	host = strings.TrimPrefix(host, "www.")
-	host = strings.TrimPrefix(host, "m.")
-	switch host {
-	case "youtube.com", "youtu.be":
-		return true
-	}
-	return false
-}
-
-// IsYouTubeMusicURL reports whether the URL points to YouTube Music (music.youtube.com).
-// These URLs require yt-dlp rather than the native YouTube API client.
-func IsYouTubeMusicURL(path string) bool {
-	if !IsURL(path) {
-		return false
-	}
-	u, err := url.Parse(path)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	host = strings.TrimPrefix(host, "www.")
-	host = strings.TrimPrefix(host, "m.")
-	return host == "music.youtube.com"
-}
-
-// IsYTDL reports whether the URL points to a site supported by yt-dlp
-// (YouTube, SoundCloud, Bandcamp, ytsearch: protocol, etc.).
-func IsYTDL(path string) bool {
-	if !IsURL(path) {
-		return false
-	}
-	// YouTube and YouTube Music URLs are handled by yt-dlp for playback.
-	if IsYouTubeURL(path) || IsYouTubeMusicURL(path) {
-		return true
-	}
-	if IsYTSearch(path) {
-		return true
-	}
-	u, err := url.Parse(path)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	host = strings.TrimPrefix(host, "www.")
-	host = strings.TrimPrefix(host, "m.")
-	switch host {
-	case "soundcloud.com",
-		"bandcamp.com",
-		"music.163.com",
-		"bilibili.com",
-		"b23.tv":
-		return true
-	}
-	// Bilibili subdomains (e.g. space.bilibili.com)
-	if strings.HasSuffix(host, ".bilibili.com") {
-		return true
-	}
-	// Bandcamp artist subdomains (e.g. artist.bandcamp.com)
-	if strings.HasSuffix(host, ".bandcamp.com") {
-		return true
-	}
-	return false
-}
-
-// IsXiaoyuzhouEpisode reports whether the URL points to a Xiaoyuzhou episode page.
-func IsXiaoyuzhouEpisode(path string) bool {
-	if !IsURL(path) {
-		return false
-	}
-	u, err := url.Parse(path)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	host = strings.TrimPrefix(host, "www.")
-	host = strings.TrimPrefix(host, "m.")
-	if host != "xiaoyuzhoufm.com" {
-		return false
-	}
-	return strings.HasPrefix(strings.ToLower(u.Path), "/episode/")
-}
-
-// IsFeed reports whether the URL points to a podcast RSS/XML feed.
-func IsFeed(path string) bool {
-	if !IsURL(path) {
-		return false
-	}
-	u, err := url.Parse(path)
-	if err != nil {
-		return false
-	}
-	ext := strings.ToLower(pathpkg.Ext(u.Path))
-	return ext == ".xml" || ext == ".rss" || ext == ".atom"
-}
-
-// TrackFromPath creates a Track by parsing the filename or URL.
-// For local files, embedded tags (ID3v2, Vorbis, MP4) are tried first,
-// falling back to "Artist - Title" filename parsing.
-func TrackFromPath(path string) Track {
-	if IsURL(path) {
-		return trackFromURL(path)
-	}
-	return readTags(path)
-}
-
-// trackFromURL creates a Track from an HTTP/HTTPS URL, extracting a clean
-// display title from the URL path (ignoring query parameters).
-func trackFromURL(rawURL string) Track {
-	t := Track{Path: rawURL, Stream: true}
-
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		t.Title = rawURL
-		return t
-	}
-
-	// Extract filename from URL path using slash semantics, not OS-specific
-	// filepath rules. URL paths always use '/'.
-	base := pathpkg.Base(u.Path)
-	if base != "" && base != "." && base != "/" {
-		name := strings.TrimSuffix(base, pathpkg.Ext(base))
-		if name != "" && name != "stream" && name != "rest" {
-			t.Title = name
-			return t
-		}
-	}
-
-	// Fallback: use hostname
-	t.Title = u.Hostname()
-	return t
-}
-
-// IsLive reports whether the track is a live stream (e.g. Icecast radio)
-func (t Track) IsLive() bool {
-	return t.Realtime
-}
-
-// DisplayName returns a formatted display string for the track.
-func (t Track) DisplayName() string {
-	if t.Artist != "" {
-		return t.Artist + " - " + t.Title
-	}
-	return t.Title
-}
-
 // Playlist manages an ordered list of tracks with shuffle and repeat support.
 // All exported methods are safe for concurrent use: the Bubbletea UI loop
 // mutates the playlist while Lua plugin goroutines read state through it.
 type Playlist struct {
-	mu        sync.Mutex
+	mu             sync.RWMutex
+	revision       uint64
+	tracks         []Track
+	order          []int // indices into tracks, shuffled or sequential
+	orderPos       []int // inverse map from track index to position in order
+	pos            int   // current position in order
+	shuffle        bool
+	repeat         RepeatMode
+	queue          []int       // track indices queued to play next
+	queuePositions map[int]int // first 1-based queue position by track index
+	queuedIdx      int         // track index currently playing from queue, -1 if none
+}
+
+// PlaylistMeta holds a consistent snapshot of playlist metadata fields.
+type PlaylistMeta struct {
+	Revision    uint64
+	Index       int
+	Len         int
+	QueueLen    int
+	Shuffled    bool
+	Repeat      RepeatMode
+	HasNext     bool
+	CurrentPath string
+}
+
+// Snapshot preserves the complete mutable playback state for later restoration.
+// Its fields are intentionally private so callers can only return it to Restore.
+type Snapshot struct {
 	tracks    []Track
-	order     []int // indices into tracks, shuffled or sequential
-	pos       int   // current position in order
+	order     []int
+	pos       int
 	shuffle   bool
 	repeat    RepeatMode
-	queue     []int // track indices queued to play next
-	queuedIdx int   // track index currently playing from queue, -1 if none
+	queue     []int
+	queuedIdx int
+}
+
+// QueueEntry identifies one play-next entry and the live playlist track it
+// references. Queue indexes are stable only until the next playlist revision.
+type QueueEntry struct {
+	TrackIndex int
+	Track      Track
 }
 
 // New creates an empty Playlist.
@@ -320,21 +81,177 @@ func New() *Playlist {
 	return &Playlist{queuedIdx: -1}
 }
 
+func (p *Playlist) rebuildQueuePositions() {
+	if len(p.queue) == 0 {
+		p.queuePositions = nil
+		return
+	}
+	p.queuePositions = make(map[int]int, len(p.queue))
+	for i, idx := range p.queue {
+		if _, exists := p.queuePositions[idx]; !exists {
+			p.queuePositions[idx] = i + 1
+		}
+	}
+}
+
+func (p *Playlist) rebuildOrderPos() {
+	if len(p.order) == 0 {
+		p.orderPos = nil
+		return
+	}
+	if cap(p.orderPos) < len(p.tracks) {
+		p.orderPos = make([]int, len(p.tracks))
+	} else {
+		p.orderPos = p.orderPos[:len(p.tracks)]
+	}
+	for i := range p.orderPos {
+		p.orderPos[i] = -1
+	}
+	for pos, idx := range p.order {
+		if idx >= 0 && idx < len(p.orderPos) {
+			p.orderPos[idx] = pos
+		}
+	}
+}
+
+func (p *Playlist) orderPositionLocked(idx int) int {
+	if idx < 0 || idx >= len(p.tracks) {
+		return -1
+	}
+	if !p.shuffle && idx < len(p.order) && p.order[idx] == idx {
+		return idx
+	}
+	if idx < len(p.orderPos) {
+		if pos := p.orderPos[idx]; pos >= 0 && pos < len(p.order) && p.order[pos] == idx {
+			return pos
+		}
+	}
+	return slices.Index(p.order, idx)
+}
+
+func cloneTrack(track Track) Track {
+	track.ProviderMeta = maps.Clone(track.ProviderMeta)
+	return track
+}
+
+func cloneTracks(tracks []Track) []Track {
+	cloned := slices.Clone(tracks)
+	for i := range cloned {
+		cloned[i] = cloneTrack(cloned[i])
+	}
+	return cloned
+}
+
+func equalTrack(a, b Track) bool {
+	if a.Path != b.Path ||
+		a.Title != b.Title ||
+		a.Artist != b.Artist ||
+		a.Album != b.Album ||
+		a.Genre != b.Genre ||
+		a.Year != b.Year ||
+		a.TrackNumber != b.TrackNumber ||
+		a.Stream != b.Stream ||
+		a.Realtime != b.Realtime ||
+		a.Feed != b.Feed ||
+		a.DurationSecs != b.DurationSecs ||
+		a.UserRating != b.UserRating ||
+		a.Bookmark != b.Bookmark ||
+		a.Restricted != b.Restricted ||
+		a.Unplayable != b.Unplayable ||
+		a.DirSourced != b.DirSourced ||
+		a.EmbeddedLyrics != b.EmbeddedLyrics ||
+		a.AlbumArtURL != b.AlbumArtURL ||
+		a.playbackContextIndex != b.playbackContextIndex {
+		return false
+	}
+	if (a.ProviderMeta == nil) != (b.ProviderMeta == nil) || !maps.Equal(a.ProviderMeta, b.ProviderMeta) {
+		return false
+	}
+	return equalTracks(a.playbackContext, b.playbackContext)
+}
+
+func equalTracks(a, b []Track) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !equalTrack(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalIndices(a, b []int) bool {
+	return (a == nil) == (b == nil) && slices.Equal(a, b)
+}
+
+func windowBounds(length, start, limit int) (int, int) {
+	start = max(0, start)
+	if limit <= 0 || start >= length {
+		return 0, 0
+	}
+	end := length
+	if limit < end-start {
+		end = start + limit
+	}
+	return start, end
+}
+
+func (p *Playlist) cloneTracksAt(indices []int) []Track {
+	tracks := make([]Track, len(indices))
+	for i, idx := range indices {
+		tracks[i] = cloneTrack(p.tracks[idx])
+	}
+	return tracks
+}
+
 // Replace clears the playlist and loads the given tracks, resetting
 // position, queue, and shuffle order.
 func (p *Playlist) Replace(tracks []Track) {
+	p.ReplaceAt(tracks, 0)
+}
+
+// ReplaceAt is Replace with the position set to track start. With shuffle
+// on, start plays first and the other tracks follow in shuffled order. A
+// start outside tracks falls back to 0.
+func (p *Playlist) ReplaceAt(tracks []Track, start int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.tracks = tracks
+	oldTracks := p.tracks
+	oldOrder := p.order
+	oldPos := p.pos
+	oldQueue := p.queue
+	oldQueuedIdx := p.queuedIdx
+
+	p.tracks = cloneTracks(tracks)
 	p.order = make([]int, len(tracks))
-	for i := range tracks {
-		p.order[i] = i
+	if len(tracks) == 0 {
+		p.orderPos = nil
+	} else {
+		p.orderPos = make([]int, len(tracks))
+		for i := range tracks {
+			p.order[i] = i
+			p.orderPos[i] = i
+		}
 	}
-	p.pos = 0
+	if start < 0 || start >= len(tracks) {
+		start = 0
+	}
+	p.pos = start
 	p.queue = nil
+	p.queuePositions = nil
 	p.queuedIdx = -1
 	if p.shuffle && len(tracks) > 0 {
 		p.doShuffle()
+	}
+	changed := oldPos != p.pos ||
+		oldQueuedIdx != p.queuedIdx ||
+		oldQueue != nil ||
+		!equalIndices(oldOrder, p.order) ||
+		!equalTracks(oldTracks, p.tracks)
+	if changed {
+		p.revision++
 	}
 }
 
@@ -342,45 +259,87 @@ func (p *Playlist) Replace(tracks []Track) {
 func (p *Playlist) Add(tracks ...Track) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	start := len(p.tracks)
-	p.tracks = append(p.tracks, tracks...)
-	for i := start; i < len(p.tracks); i++ {
-		p.order = append(p.order, i)
-	}
-	if !p.shuffle || len(tracks) == 0 {
+	tracks = cloneTracks(tracks)
+	if len(tracks) == 0 {
 		return
 	}
-	// Shuffle mode: mix newly added tracks into the upcoming playback order
-	// without disturbing already-played items or the current position.
+	start := len(p.tracks)
+	p.tracks = append(p.tracks, tracks...)
+	if !p.shuffle {
+		if len(p.orderPos) == start {
+			p.orderPos = slices.Grow(p.orderPos, len(tracks))
+			for i := start; i < len(p.tracks); i++ {
+				p.order = append(p.order, i)
+				p.orderPos = append(p.orderPos, i)
+			}
+		} else {
+			for i := start; i < len(p.tracks); i++ {
+				p.order = append(p.order, i)
+			}
+			p.rebuildOrderPos()
+		}
+		p.revision++
+		return
+	}
+	// Shuffle mode mixes newly added tracks into the upcoming playback order
+	// without changing already-played items or the current position.
 	if start == 0 {
+		for i := start; i < len(p.tracks); i++ {
+			p.order = append(p.order, i)
+		}
 		p.pos = 0
 		p.doShuffle()
+		p.revision++
 		return
 	}
 	if p.pos < 0 {
 		p.pos = 0
 	}
-	if p.pos >= len(p.order) {
-		// Inconsistent internal state; recover by re-shuffling so newly added
-		// tracks don't end up in sequential order.
+	if p.pos >= start {
+		// Recover from an invalid position by shuffling the list.
+		for i := start; i < len(p.tracks); i++ {
+			p.order = append(p.order, i)
+		}
 		p.pos = 0
 		p.doShuffle()
+		p.revision++
 		return
 	}
-	// tail is an alias into p.order's backing array; shuffling it
-	// directly reorders the upcoming entries in p.order in-place.
-	tail := p.order[p.pos+1:]
-	for i := len(tail) - 1; i > 0; i-- {
-		j := rand.Intn(i + 1)
-		tail[i], tail[j] = tail[j], tail[i]
+	inSync := len(p.orderPos) == start
+	if inSync {
+		p.orderPos = slices.Grow(p.orderPos, len(tracks))
 	}
+	for i := start; i < len(p.tracks); i++ {
+		end := len(p.order)
+		p.order = append(p.order, i)
+		if inSync {
+			p.orderPos = append(p.orderPos, end)
+		}
+		j := p.pos + 1 + rand.Intn(end-p.pos)
+		p.order[end], p.order[j] = p.order[j], p.order[end]
+		if inSync {
+			p.orderPos[p.order[end]] = end
+			p.orderPos[p.order[j]] = j
+		}
+	}
+	if !inSync {
+		p.rebuildOrderPos()
+	}
+	p.revision++
 }
 
 // Len returns the number of tracks.
 func (p *Playlist) Len() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	return len(p.tracks)
+}
+
+// Revision returns the monotonic version of the playlist's mutable state.
+func (p *Playlist) Revision() uint64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.revision
 }
 
 func (p *Playlist) currentTrackIndex() int {
@@ -448,6 +407,7 @@ func (p *Playlist) nextShuffleWrap() (orderPos int, trackIdx int, ok bool) {
 	}
 	p.order = origOrder
 	p.pos = origPos
+	p.rebuildOrderPos()
 	return -1, -1, false
 }
 
@@ -482,30 +442,31 @@ func (p *Playlist) resolveSelectedPlayablePos() (orderPos int, trackIdx int, ok 
 
 // Current returns the currently selected track and its index.
 func (p *Playlist) Current() (Track, int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	if len(p.tracks) == 0 {
 		return Track{}, -1
 	}
 	idx := p.currentTrackIndex()
-	return p.tracks[idx], idx
+	return cloneTrack(p.tracks[idx]), idx
 }
 
 // Index returns the track index of the current position.
 func (p *Playlist) Index() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	return p.currentTrackIndex()
 }
 
 func (p *Playlist) CurrentIsQueued() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	return p.queuedIdx >= 0
 }
 
 func (p *Playlist) atShuffleWrap() bool {
-	return p.repeat == RepeatAll && p.shuffle && len(p.queue) == 0 && p.queuedIdx == -1 && p.pos+1 >= len(p.order)
+	_, _, hasQueued := p.nextPlayableQueued()
+	return p.repeat == RepeatAll && p.shuffle && !hasQueued && p.queuedIdx == -1 && p.pos+1 >= len(p.order)
 }
 
 // SelectionActivation describes the playable track activated from the selected row.
@@ -515,12 +476,26 @@ type SelectionActivation struct {
 	Skipped bool
 }
 
+// PeekSelected returns the track that ActivateSelected would activate,
+// without a change to the playlist.
+func (p *Playlist) PeekSelected() (Track, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	_, idx, ok := p.resolveSelectedPlayablePos()
+	if !ok {
+		return Track{}, false
+	}
+	return cloneTrack(p.tracks[idx]), true
+}
+
 // ActivateSelected promotes the selected row to the active playable track.
 // Queue state is ignored for candidate selection and left unchanged. If no
 // playable track can be activated, playlist state is unchanged.
 func (p *Playlist) ActivateSelected() (SelectionActivation, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	origPos := p.pos
+	origQueuedIdx := p.queuedIdx
 	selectedPos := p.pos
 	orderPos, idx, ok := p.resolveSelectedPlayablePos()
 	if !ok {
@@ -528,8 +503,11 @@ func (p *Playlist) ActivateSelected() (SelectionActivation, bool) {
 	}
 	p.pos = orderPos
 	p.queuedIdx = -1
+	if p.pos != origPos || p.queuedIdx != origQueuedIdx {
+		p.revision++
+	}
 	return SelectionActivation{
-		Track:   p.tracks[idx],
+		Track:   cloneTrack(p.tracks[idx]),
 		Index:   idx,
 		Skipped: orderPos != selectedPos,
 	}, true
@@ -537,10 +515,29 @@ func (p *Playlist) ActivateSelected() (SelectionActivation, bool) {
 
 // Next advances to the next track according to queue, repeat, and shuffle.
 // Unplayable queued entries are pruned as playback advances. RepeatOne still
-// limits playback to the current track.
+// limits playback to the current track. A queued track that is also the next
+// track in play order moves the position onto it, so it plays once.
 func (p *Playlist) Next() (Track, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.nextLocked(p.repeat)
+}
+
+// Skip is Next for a skip the user asks for. RepeatOne repeats a track when it
+// ends, so a skip moves on in play order as with repeat off, the way Prev
+// already moves back. RepeatOff and RepeatAll skip as Next advances.
+func (p *Playlist) Skip() (Track, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	mode := p.repeat
+	if mode == RepeatOne {
+		mode = RepeatOff
+	}
+	return p.nextLocked(mode)
+}
+
+// nextLocked is Next with repeat read as mode. The caller holds p.mu.
+func (p *Playlist) nextLocked(mode RepeatMode) (Track, bool) {
 	if len(p.tracks) == 0 {
 		return Track{}, false
 	}
@@ -549,49 +546,132 @@ func (p *Playlist) Next() (Track, bool) {
 
 	if idx, remaining, ok := p.nextPlayableQueued(); ok {
 		p.queue = remaining
+		p.rebuildQueuePositions()
 		p.queuedIdx = idx
-		return p.tracks[idx], true
+		// The play order resumes after the queue. Without this, it plays the
+		// queued track again when that track was next in the order. With
+		// queuedIdx set, advanceFromOrder does not reshuffle.
+		if mode != RepeatOne {
+			if orderPos, next, ok := p.advanceFromOrder(); ok && next == idx {
+				p.pos = orderPos
+				p.queuedIdx = -1
+			}
+		}
+		p.revision++
+		return cloneTrack(p.tracks[idx]), true
 	}
+	queueCleared := false
 	if len(p.queue) > 0 {
 		p.queue = nil
+		p.queuePositions = nil
+		queueCleared = true
 	}
-	if p.repeat == RepeatOne {
+	if mode == RepeatOne {
 		idx := p.currentOrderTrackIndex()
 		if p.isPlayable(idx) {
 			p.queuedIdx = -1
-			return p.tracks[idx], true
+			if queueCleared || origQueuedIdx != -1 {
+				p.revision++
+			}
+			return cloneTrack(p.tracks[idx]), true
 		}
 		p.pos = origPos
 		p.queuedIdx = origQueuedIdx
+		if queueCleared {
+			p.revision++
+		}
 		return Track{}, false
 	}
 
+	shuffleWrap := p.atShuffleWrap()
+	var origOrder []int
+	if shuffleWrap {
+		origOrder = slices.Clone(p.order)
+	}
 	orderPos, idx, ok := p.advanceFromOrder()
 	if !ok {
 		p.pos = origPos
 		p.queuedIdx = origQueuedIdx
+		if queueCleared {
+			p.revision++
+		}
 		return Track{}, false
 	}
 	p.queuedIdx = -1
 	p.pos = orderPos
-	return p.tracks[idx], true
+	if queueCleared || origQueuedIdx != -1 || origPos != orderPos || (shuffleWrap && !slices.Equal(p.order, origOrder)) {
+		p.revision++
+	}
+	return cloneTrack(p.tracks[idx]), true
+}
+
+func (p *Playlist) hasNextLocked() bool {
+	if len(p.tracks) == 0 {
+		return false
+	}
+	if _, _, ok := p.nextPlayableQueued(); ok {
+		return true
+	}
+	if p.repeat == RepeatOne {
+		return p.isPlayable(p.currentOrderTrackIndex())
+	}
+	if _, _, ok := p.firstPlayableOrderSlot(p.pos+1, len(p.order)); ok {
+		return true
+	}
+	if p.repeat != RepeatAll {
+		return false
+	}
+	_, _, ok := p.firstPlayableOrderSlot(0, len(p.order))
+	return ok
+}
+
+// Meta returns playlist metadata under one read lock without track map clones.
+func (p *Playlist) Meta() PlaylistMeta {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	idx := p.currentTrackIndex()
+	currentPath := ""
+	if idx >= 0 && idx < len(p.tracks) {
+		currentPath = p.tracks[idx].Path
+	}
+	return PlaylistMeta{
+		Revision:    p.revision,
+		Index:       idx,
+		Len:         len(p.tracks),
+		QueueLen:    len(p.queue),
+		Shuffled:    p.shuffle,
+		Repeat:      p.repeat,
+		HasNext:     p.hasNextLocked(),
+		CurrentPath: currentPath,
+	}
+}
+
+// HasNext reports whether a playable track follows the current one in play
+// order: the play-next queue first, then repeat-one, then the shuffled or
+// sequential order, wrapping to the start when repeat-all is on. Unlike
+// PeekNext it answers existence, so it stays true at a shuffle wrap where the
+// next track is not decided yet.
+func (p *Playlist) HasNext() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.hasNextLocked()
 }
 
 // PeekNext returns the next track without advancing the playlist position.
 // Returns false when the next track can't be predicted (e.g., shuffle wrap).
 func (p *Playlist) PeekNext() (Track, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	if len(p.tracks) == 0 {
 		return Track{}, false
 	}
 	if idx, _, ok := p.nextPlayableQueued(); ok {
-		return p.tracks[idx], true
+		return cloneTrack(p.tracks[idx]), true
 	}
 	if p.repeat == RepeatOne {
 		idx := p.currentOrderTrackIndex()
 		if p.isPlayable(idx) {
-			return p.tracks[idx], true
+			return cloneTrack(p.tracks[idx]), true
 		}
 		return Track{}, false
 	}
@@ -602,7 +682,7 @@ func (p *Playlist) PeekNext() (Track, bool) {
 	if !ok {
 		return Track{}, false
 	}
-	return p.tracks[idx], true
+	return cloneTrack(p.tracks[idx]), true
 }
 
 // Prev moves to the previous track, skipping unavailable tracks.
@@ -619,32 +699,40 @@ func (p *Playlist) Prev() (Track, bool) {
 
 	if orderPos, idx, ok := p.lastPlayableOrderSlot(p.pos - 1); ok {
 		p.pos = orderPos
-		return p.tracks[idx], true
+		if p.pos != origPos || p.queuedIdx != origQueuedIdx {
+			p.revision++
+		}
+		return cloneTrack(p.tracks[idx]), true
 	}
 	if p.repeat == RepeatAll {
 		if orderPos, idx, ok := p.lastPlayableOrderSlot(len(p.order) - 1); ok {
 			p.pos = orderPos
-			return p.tracks[idx], true
+			if p.pos != origPos || p.queuedIdx != origQueuedIdx {
+				p.revision++
+			}
+			return cloneTrack(p.tracks[idx]), true
 		}
 	}
 	p.pos = origPos
 	p.queuedIdx = origQueuedIdx
 	if origQueuedIdx >= 0 {
-		return p.tracks[origQueuedIdx], false
+		return cloneTrack(p.tracks[origQueuedIdx]), false
 	}
-	return p.tracks[p.order[p.pos]], false
+	return cloneTrack(p.tracks[p.order[p.pos]]), false
 }
 
 // SetIndex sets the current position to the given track index.
 func (p *Playlist) SetIndex(i int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	origPos := p.pos
+	origQueuedIdx := p.queuedIdx
 	p.queuedIdx = -1
-	for pos, idx := range p.order {
-		if idx == i {
-			p.pos = pos
-			return
-		}
+	if pos := p.orderPositionLocked(i); pos >= 0 {
+		p.pos = pos
+	}
+	if p.pos != origPos || p.queuedIdx != origQueuedIdx {
+		p.revision++
 	}
 }
 
@@ -652,9 +740,17 @@ func (p *Playlist) SetIndex(i int) {
 func (p *Playlist) Queue(trackIdx int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if trackIdx >= 0 && trackIdx < len(p.tracks) {
-		p.queue = append(p.queue, trackIdx)
+	if trackIdx < 0 || trackIdx >= len(p.tracks) {
+		return
 	}
+	p.queue = append(p.queue, trackIdx)
+	if _, exists := p.queuePositions[trackIdx]; !exists {
+		if p.queuePositions == nil {
+			p.queuePositions = make(map[int]int)
+		}
+		p.queuePositions[trackIdx] = len(p.queue)
+	}
+	p.revision++
 }
 
 // Dequeue removes a track from the queue. Returns true if it was found.
@@ -664,6 +760,8 @@ func (p *Playlist) Dequeue(trackIdx int) bool {
 	for i, idx := range p.queue {
 		if idx == trackIdx {
 			p.queue = slices.Delete(p.queue, i, i+1)
+			p.rebuildQueuePositions()
+			p.revision++
 			return true
 		}
 	}
@@ -673,39 +771,105 @@ func (p *Playlist) Dequeue(trackIdx int) bool {
 // QueuePosition returns the 1-based position of a track in the queue,
 // or 0 if the track is not queued.
 func (p *Playlist) QueuePosition(trackIdx int) int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for i, idx := range p.queue {
-		if idx == trackIdx {
-			return i + 1
-		}
-	}
-	return 0
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.queuePositions[trackIdx]
 }
 
 // QueueLen returns the number of tracks in the queue.
 func (p *Playlist) QueueLen() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	return len(p.queue)
 }
 
 // QueueTracks returns copies of the tracks in queue order.
 func (p *Playlist) QueueTracks() []Track {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	out := make([]Track, len(p.queue))
-	for i, idx := range p.queue {
-		out[i] = p.tracks[idx]
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.cloneTracksAt(p.queue)
+}
+
+// QueueEntries returns copies of play-next entries in their playback order.
+func (p *Playlist) QueueEntries() []QueueEntry {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	entries := make([]QueueEntry, len(p.queue))
+	for i, index := range p.queue {
+		entries[i] = QueueEntry{TrackIndex: index, Track: cloneTrack(p.tracks[index])}
 	}
-	return out
+	return entries
+}
+
+// QueueWindow returns copies of at most limit queued tracks starting at start.
+func (p *Playlist) QueueWindow(start, limit int) []Track {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	start, end := windowBounds(len(p.queue), start, limit)
+	if start == end {
+		return nil
+	}
+	return p.cloneTracksAt(p.queue[start:end])
 }
 
 // ClearQueue removes all entries from the play-next queue.
 func (p *Playlist) ClearQueue() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if len(p.queue) == 0 && p.queuePositions == nil {
+		return
+	}
 	p.queue = nil
+	p.queuePositions = nil
+	p.revision++
+}
+
+// Snapshot returns an independent copy of the playlist's mutable state.
+func (p *Playlist) Snapshot() Snapshot {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.snapshot()
+}
+
+func (p *Playlist) snapshot() Snapshot {
+	return Snapshot{
+		tracks:    cloneTracks(p.tracks),
+		order:     slices.Clone(p.order),
+		pos:       p.pos,
+		shuffle:   p.shuffle,
+		repeat:    p.repeat,
+		queue:     slices.Clone(p.queue),
+		queuedIdx: p.queuedIdx,
+	}
+}
+
+func (p *Playlist) matches(snapshot Snapshot) bool {
+	return equalTracks(p.tracks, snapshot.tracks) &&
+		equalIndices(p.order, snapshot.order) &&
+		p.pos == snapshot.pos &&
+		p.shuffle == snapshot.shuffle &&
+		p.repeat == snapshot.repeat &&
+		equalIndices(p.queue, snapshot.queue) &&
+		p.queuedIdx == snapshot.queuedIdx
+}
+
+// Restore replaces the playlist's mutable state with a prior Snapshot.
+func (p *Playlist) Restore(snapshot Snapshot) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.matches(snapshot) {
+		return
+	}
+	p.tracks = cloneTracks(snapshot.tracks)
+	p.order = slices.Clone(snapshot.order)
+	p.pos = snapshot.pos
+	p.shuffle = snapshot.shuffle
+	p.repeat = snapshot.repeat
+	p.queue = slices.Clone(snapshot.queue)
+	p.queuedIdx = snapshot.queuedIdx
+	p.rebuildOrderPos()
+	p.rebuildQueuePositions()
+	p.revision++
 }
 
 // RemoveQueueAt removes the entry at the given 0-based queue position.
@@ -714,6 +878,8 @@ func (p *Playlist) RemoveQueueAt(pos int) {
 	defer p.mu.Unlock()
 	if pos >= 0 && pos < len(p.queue) {
 		p.queue = slices.Delete(p.queue, pos, pos+1)
+		p.rebuildQueuePositions()
+		p.revision++
 	}
 }
 
@@ -725,6 +891,8 @@ func (p *Playlist) MoveQueue(from, to int) bool {
 		return false
 	}
 	p.queue[from], p.queue[to] = p.queue[to], p.queue[from]
+	p.rebuildQueuePositions()
+	p.revision++
 	return true
 }
 
@@ -758,6 +926,7 @@ func (p *Playlist) Move(from, to int) bool {
 			p.queue[i] = from
 		}
 	}
+	p.rebuildQueuePositions()
 	if p.queuedIdx == from {
 		p.queuedIdx = to
 	} else if p.queuedIdx == to {
@@ -773,8 +942,42 @@ func (p *Playlist) Move(from, to int) bool {
 		}
 		p.pos = cur
 	}
+	p.rebuildOrderPos()
 
+	p.revision++
 	return true
+}
+
+// Reverse flips the track order. The current track, the play-next queue
+// and, with shuffle on, the play order keep pointing at the same tracks.
+// With shuffle off, playback follows the new visual order.
+func (p *Playlist) Reverse() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := len(p.tracks)
+	if n < 2 {
+		return
+	}
+	slices.Reverse(p.tracks)
+	for i, idx := range p.order {
+		p.order[i] = n - 1 - idx
+	}
+	for i, idx := range p.queue {
+		p.queue[i] = n - 1 - idx
+	}
+	p.rebuildQueuePositions()
+	if p.queuedIdx >= 0 {
+		p.queuedIdx = n - 1 - p.queuedIdx
+	}
+	if !p.shuffle {
+		cur := p.order[p.pos]
+		for i := range p.order {
+			p.order[i] = i
+		}
+		p.pos = cur
+	}
+	p.rebuildOrderPos()
+	p.revision++
 }
 
 // Remove deletes the track at index idx, updating order, queue, and position
@@ -803,6 +1006,7 @@ func (p *Playlist) Remove(idx int) bool {
 		newOrder = append(newOrder, ord)
 	}
 	p.order = newOrder
+	p.rebuildOrderPos()
 
 	if removedOrderPos >= 0 && removedOrderPos < p.pos {
 		p.pos--
@@ -825,6 +1029,7 @@ func (p *Playlist) Remove(idx int) bool {
 		newQueue = append(newQueue, q)
 	}
 	p.queue = newQueue
+	p.rebuildQueuePositions()
 
 	switch {
 	case p.queuedIdx == idx:
@@ -833,6 +1038,7 @@ func (p *Playlist) Remove(idx int) bool {
 		p.queuedIdx--
 	}
 
+	p.revision++
 	return true
 }
 
@@ -841,37 +1047,96 @@ func (p *Playlist) SetTrack(i int, t Track) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if i >= 0 && i < len(p.tracks) {
-		p.tracks[i] = t
-	}
-}
-
-// Tracks returns all tracks in the playlist.
-func (p *Playlist) Tracks() []Track {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.tracks
-}
-
-// ToggleBookmark flips the Bookmark flag on the track at the given index.
-func (p *Playlist) ToggleBookmark(idx int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if idx >= 0 && idx < len(p.tracks) {
-		p.tracks[idx].Bookmark = !p.tracks[idx].Bookmark
-	}
-}
-
-// BookmarkCount returns the number of bookmarked tracks.
-func (p *Playlist) BookmarkCount() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	n := 0
-	for _, t := range p.tracks {
-		if t.Bookmark {
-			n++
+		t = cloneTrack(t)
+		if equalTrack(p.tracks[i], t) {
+			return
 		}
+		p.tracks[i] = t
+		p.revision++
 	}
-	return n
+}
+
+// Tracks returns an independent snapshot of all tracks in the playlist.
+// Render paths should use OrderWindow to avoid copying the full playlist.
+func (p *Playlist) Tracks() []Track {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return cloneTracks(p.tracks)
+}
+
+// TracksAndQueue returns an independent snapshot of all tracks and the track
+// indices of the play-next queue in queue order. It reads both under one
+// lock, so the indices always refer to the returned tracks.
+func (p *Playlist) TracksAndQueue() ([]Track, []int) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return cloneTracks(p.tracks), slices.Clone(p.queue)
+}
+
+// Track returns an independent copy of the track at index.
+func (p *Playlist) Track(index int) (Track, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if index < 0 || index >= len(p.tracks) {
+		return Track{}, false
+	}
+	return cloneTrack(p.tracks[index]), true
+}
+
+// OrderWindow returns the track indices and independent track copies at no
+// more than limit play order positions from position start. While shuffle is
+// on, the play order is the shuffle order. Otherwise, it is the track order.
+// It is intended for bounded render windows.
+func (p *Playlist) OrderWindow(start, limit int) ([]int, []Track) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	start, end := windowBounds(len(p.order), start, limit)
+	if start == end {
+		return nil, nil
+	}
+	indices := slices.Clone(p.order[start:end])
+	return indices, p.cloneTracksAt(indices)
+}
+
+// OrderWindowShallow returns the track indices and shallow track copies for at
+// most count play order positions from start. The returned tracks share
+// ProviderMeta maps with the playlist and are for read-only rendering.
+func (p *Playlist) OrderWindowShallow(start, count int) ([]int, []Track) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	start, end := windowBounds(len(p.order), start, count)
+	if start == end {
+		return nil, nil
+	}
+	indices := slices.Clone(p.order[start:end])
+	tracks := make([]Track, len(indices))
+	for i, idx := range indices {
+		tracks[i] = p.tracks[idx]
+	}
+	return indices, tracks
+}
+
+// DisplayNames returns the display name of every track in track order without
+// cloning ProviderMeta maps.
+func (p *Playlist) DisplayNames() []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if len(p.tracks) == 0 {
+		return nil
+	}
+	names := make([]string, len(p.tracks))
+	for i := range p.tracks {
+		names[i] = p.tracks[i].DisplayName()
+	}
+	return names
+}
+
+// OrderPosition returns the play order position of the track at index idx.
+// It returns -1 if idx is out of range.
+func (p *Playlist) OrderPosition(idx int) int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.orderPositionLocked(idx)
 }
 
 // ToggleShuffle enables or disables shuffle mode.
@@ -881,18 +1146,22 @@ func (p *Playlist) ToggleShuffle() {
 	defer p.mu.Unlock()
 	p.shuffle = !p.shuffle
 	if len(p.tracks) == 0 {
+		p.revision++
 		return
 	}
 	if p.shuffle {
 		p.doShuffle()
-		return
+	} else {
+		cur := p.order[p.pos]
+		p.order = make([]int, len(p.tracks))
+		p.orderPos = make([]int, len(p.tracks))
+		for i := range p.order {
+			p.order[i] = i
+			p.orderPos[i] = i
+		}
+		p.pos = cur
 	}
-	cur := p.order[p.pos]
-	p.order = make([]int, len(p.tracks))
-	for i := range p.order {
-		p.order[i] = i
-	}
-	p.pos = cur
+	p.revision++
 }
 
 func (p *Playlist) doShuffle() {
@@ -911,6 +1180,7 @@ func (p *Playlist) doShuffle() {
 	p.order = append(p.order, cur)
 	p.order = append(p.order, others...)
 	p.pos = 0
+	p.rebuildOrderPos()
 }
 
 // CycleRepeat cycles through Off -> All -> One.
@@ -918,25 +1188,29 @@ func (p *Playlist) CycleRepeat() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.repeat = (p.repeat + 1) % 3
+	p.revision++
 }
 
 // SetRepeat sets the repeat mode directly.
 func (p *Playlist) SetRepeat(mode RepeatMode) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.repeat = mode
+	if p.repeat != mode {
+		p.repeat = mode
+		p.revision++
+	}
 }
 
 // Shuffled returns whether shuffle is enabled.
 func (p *Playlist) Shuffled() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	return p.shuffle
 }
 
 // Repeat returns the current repeat mode.
 func (p *Playlist) Repeat() RepeatMode {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	return p.repeat
 }

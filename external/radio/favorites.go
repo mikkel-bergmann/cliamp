@@ -6,10 +6,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/bjarneo/cliamp/internal/appdir"
+	"github.com/bjarneo/cliamp/internal/fileutil"
 	"github.com/bjarneo/cliamp/internal/tomlutil"
 )
 
@@ -17,6 +20,8 @@ const favoritesFile = "radio_favorites.toml"
 
 // Favorites manages a persistent set of favorite radio stations.
 type Favorites struct {
+	mu       sync.RWMutex
+	revision uint64
 	stations []CatalogStation
 	byURL    map[string]struct{}
 	path     string
@@ -43,65 +48,157 @@ func LoadFavorites() *Favorites {
 
 // Stations returns all favorite stations.
 func (f *Favorites) Stations() []CatalogStation {
-	return f.stations
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return slices.Clone(f.stations)
 }
 
 // Contains returns true if the station URL is in favorites.
 func (f *Favorites) Contains(url string) bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	_, ok := f.byURL[url]
 	return ok
 }
 
-// Add adds a station to favorites and saves to disk.
-func (f *Favorites) Add(s CatalogStation) error {
-	if f.Contains(s.URL) {
-		return nil
-	}
-	f.stations = append(f.stations, s)
-	f.byURL[s.URL] = struct{}{}
-	return f.save()
+// Count returns the number of saved stations.
+func (f *Favorites) Count() int {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return len(f.stations)
 }
 
-// Remove removes a station by URL from favorites and saves to disk.
-func (f *Favorites) Remove(url string) error {
-	if !f.Contains(url) {
-		return nil
-	}
-	for i, s := range f.stations {
-		if s.URL == url {
-			f.stations = append(f.stations[:i], f.stations[i+1:]...)
-			break
-		}
-	}
-	delete(f.byURL, url)
-	return f.save()
+// Revision changes when a successful toggle publishes a new local snapshot.
+func (f *Favorites) Revision() uint64 {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.revision
 }
 
-func (f *Favorites) save() error {
+// Toggle applies the opposite of this instance's displayed membership to the
+// latest file contents. An intent already applied by another instance is a
+// successful no-op on disk, not a second toggle. The result is the new favorite
+// state. Failed persistence leaves the local snapshot unchanged.
+func (f *Favorites) Toggle(s CatalogStation) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, wasFavorite := f.byURL[s.URL]
+	favorite := !wasFavorite
 	if f.path == "" {
 		dir, err := appdir.Dir()
 		if err != nil {
-			return err
+			return false, fmt.Errorf("resolve radio favorites directory: %w", err)
 		}
 		f.path = filepath.Join(dir, favoritesFile)
 	}
-	if err := os.MkdirAll(filepath.Dir(f.path), 0o755); err != nil {
-		return err
+	if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
+		return false, fmt.Errorf("create radio favorites directory: %w", err)
 	}
+	unlock, err := fileutil.LockFile(f.path + ".lock")
+	if err != nil {
+		return false, fmt.Errorf("lock radio favorites: %w", err)
+	}
+	defer func() { _ = unlock() }()
 
+	stations, err := loadFavoriteStations(f.path)
+	if err != nil {
+		return false, fmt.Errorf("load radio favorites: %w", err)
+	}
+	exists := slices.ContainsFunc(stations, func(station CatalogStation) bool {
+		return station.URL == s.URL
+	})
+	if exists != favorite {
+		if favorite {
+			stations = append(stations, s)
+		} else {
+			stations = slices.DeleteFunc(stations, func(station CatalogStation) bool {
+				return station.URL == s.URL
+			})
+		}
+		if err := f.save(stations); err != nil {
+			return false, fmt.Errorf("save radio favorites: %w", err)
+		}
+	}
+	f.setStations(stations)
+	return favorite, nil
+}
+
+// Update replaces the stored station with s. It matches the old entry by its
+// previous URL or by the directory UUID, so a station whose URL changed keeps
+// its place in the list. It reports false when the station is not a favorite.
+func (f *Favorites) Update(oldURL string, s CatalogStation) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.path == "" || s.URL == "" {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
+		return false, fmt.Errorf("create radio favorites directory: %w", err)
+	}
+	unlock, err := fileutil.LockFile(f.path + ".lock")
+	if err != nil {
+		return false, fmt.Errorf("lock radio favorites: %w", err)
+	}
+	defer func() { _ = unlock() }()
+
+	stations, err := loadFavoriteStations(f.path)
+	if err != nil {
+		return false, fmt.Errorf("load radio favorites: %w", err)
+	}
+	idx := -1
+	for i, station := range stations {
+		if station.URL == oldURL || (s.StationUUID != "" && station.StationUUID == s.StationUUID) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false, nil
+	}
+	if stations[idx] == s {
+		return false, nil
+	}
+	stations[idx] = s
+	if err := f.save(stations); err != nil {
+		return false, fmt.Errorf("save radio favorites: %w", err)
+	}
+	f.setStations(stations)
+	return true, nil
+}
+
+// setStations publishes a new snapshot and rebuilds the URL index.
+func (f *Favorites) setStations(stations []CatalogStation) {
+	f.stations = stations
+	f.byURL = make(map[string]struct{}, len(stations))
+	for _, station := range stations {
+		f.byURL[station.URL] = struct{}{}
+	}
+	f.revision++
+}
+
+func (f *Favorites) save(stations []CatalogStation) error {
 	// Build the full content in memory (writes to a Builder can't fail), then
-	// write a temp file and rename so a partial/failed write can never truncate
-	// or corrupt the existing favorites file.
+	// hand it to WriteFileAtomic so a partial or failed write can never
+	// truncate or corrupt the existing favorites file.
 	var b strings.Builder
-	for i, s := range f.stations {
+	for i, s := range stations {
 		if i > 0 {
 			fmt.Fprintln(&b)
 		}
 		fmt.Fprintln(&b, "[[station]]")
 		fmt.Fprintf(&b, "name = %q\n", s.Name)
 		fmt.Fprintf(&b, "url = %q\n", s.URL)
+		if s.StationUUID != "" {
+			fmt.Fprintf(&b, "stationuuid = %q\n", s.StationUUID)
+		}
 		if s.Country != "" {
 			fmt.Fprintf(&b, "country = %q\n", s.Country)
+		}
+		if s.CountryCode != "" {
+			fmt.Fprintf(&b, "countrycode = %q\n", s.CountryCode)
+		}
+		if s.State != "" {
+			fmt.Fprintf(&b, "state = %q\n", s.State)
 		}
 		if s.Bitrate > 0 {
 			fmt.Fprintf(&b, "bitrate = %d\n", s.Bitrate)
@@ -117,11 +214,7 @@ func (f *Favorites) save() error {
 		}
 	}
 
-	tmp := f.path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, f.path)
+	return fileutil.WriteFileAtomic(f.path, []byte(b.String()), 0o644)
 }
 
 // loadFavoriteStations parses the favorites TOML file.
@@ -137,12 +230,15 @@ func loadFavoriteStations(path string) ([]CatalogStation, error) {
 	var stations []CatalogStation
 	tomlutil.ParseSections(data, "station", func(f map[string]string) {
 		s := CatalogStation{
-			Name:     f["name"],
-			URL:      f["url"],
-			Country:  f["country"],
-			Codec:    f["codec"],
-			Tags:     f["tags"],
-			Homepage: f["homepage"],
+			StationUUID: f["stationuuid"],
+			Name:        f["name"],
+			URL:         f["url"],
+			Country:     f["country"],
+			CountryCode: f["countrycode"],
+			State:       f["state"],
+			Codec:       f["codec"],
+			Tags:        f["tags"],
+			Homepage:    f["homepage"],
 		}
 		if n, err := strconv.Atoi(f["bitrate"]); err == nil {
 			s.Bitrate = n

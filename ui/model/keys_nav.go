@@ -1,6 +1,9 @@
 package model
 
 import (
+	"slices"
+	"strings"
+
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/bjarneo/cliamp/playlist"
@@ -10,11 +13,26 @@ import (
 // handleNavBrowserKey processes key presses while the provider browser is open.
 func (m *Model) handleNavBrowserKey(msg tea.KeyPressMsg) tea.Cmd {
 	if m.navBrowser.prov == nil {
+		m.cancelNavRequests()
 		m.navBrowser.visible = false
 		return nil
 	}
+	// The replace prompt owns the keys until it is answered, like the delete
+	// prompt of the playlist manager.
+	if m.navBrowser.confirmReplace {
+		return m.handleNavReplacePromptKey(msg)
+	}
 
 	key := msg.String()
+
+	// Providers with a preferred route use N as the mode chooser while their
+	// hierarchy is open. Other providers retain N as the Navidrome quick-switch.
+	if !m.navBrowser.searching && key == "N" {
+		if _, ok := m.navBrowser.prov.(provider.DefaultBrowseModeProvider); ok {
+			m.openNavBrowserWith(m.navBrowser.prov)
+			return nil
+		}
+	}
 
 	if !m.navBrowser.searching && key == "ctrl+f" {
 		m.openProviderSearchWith(m.navBrowser.prov)
@@ -23,8 +41,8 @@ func (m *Model) handleNavBrowserKey(msg tea.KeyPressMsg) tea.Cmd {
 
 	// Shift+letter quick-switch to another provider — only when not typing
 	// into the filter, so users can still type capital letters in queries.
-	if !m.navBrowser.searching {
-		if cmd := m.quickSwitchProvider(key); cmd != nil {
+	if !m.navBrowser.searching && (key != "R" || m.navBrowser.screen != navBrowseScreenTracks) {
+		if cmd, ok := m.quickSwitchProvider(key); ok {
 			return cmd
 		}
 	}
@@ -47,6 +65,15 @@ func (m *Model) handleNavBrowserKey(msg tea.KeyPressMsg) tea.Cmd {
 				m.navClearSearch()
 			} else {
 				m.navBrowser.searching = true
+				if m.navBrowser.mode == navBrowseModeByAlbum &&
+					m.navBrowser.screen == navBrowseScreenList && !m.navBrowser.albumDone {
+					if ab, ok := m.navBrowser.prov.(provider.AlbumBrowser); ok {
+						m.navBrowser.albumLoading = true
+						gen := m.nextNavRequest()
+						ctx, cancel := m.newNavContext()
+						return fetchNavRemainingAlbumsCmd(ctx, cancel, ab, m.navBrowser.sortType, len(m.navBrowser.albums), gen)
+					}
+				}
 			}
 			return nil
 		}
@@ -61,73 +88,67 @@ func (m *Model) handleNavBrowserKey(msg tea.KeyPressMsg) tea.Cmd {
 		return m.handleNavByArtistKey(msg)
 	case navBrowseModeByArtistAlbum:
 		return m.handleNavByArtistAlbumKey(msg)
+	case navBrowseModeByGenre:
+		return m.handleNavByGenreKey(msg)
 	}
 	return nil
 }
 
+type navMenuItem struct {
+	label string
+	mode  provider.BrowseMode
+}
+
+// navMenuItems lists only the routes the browsed provider can actually serve.
+// Offering a level the provider does not implement is not a harmless extra
+// row: selecting it closes the browser with no explanation.
+func (m Model) navMenuItems() []navMenuItem {
+	labels := m.navLabels()
+	var items []navMenuItem
+	if _, ok := m.navBrowser.prov.(provider.AlbumBrowser); ok {
+		items = append(items, navMenuItem{label: "By " + labels.album, mode: provider.BrowseAlbums})
+	}
+	if _, ok := m.navBrowser.prov.(provider.ArtistBrowser); ok {
+		items = append(items,
+			navMenuItem{label: "By " + labels.artist, mode: provider.BrowseArtists},
+			navMenuItem{label: "By " + labels.artist + " / " + labels.album, mode: provider.BrowseArtistAlbums},
+		)
+	}
+	if _, ok := m.navBrowser.prov.(provider.GenreBrowser); ok {
+		items = append(items, navMenuItem{label: labels.genresTitle(), mode: provider.BrowseGenres})
+	}
+	if restricted, ok := m.navBrowser.prov.(provider.BrowseModeProvider); ok {
+		modes := restricted.BrowseModes()
+		items = slices.DeleteFunc(items, func(item navMenuItem) bool { return !slices.Contains(modes, item.mode) })
+	}
+	return items
+}
+
 func (m *Model) handleNavMenuKey(msg tea.KeyPressMsg) tea.Cmd {
-	const menuItems = 3
+	menuItems := m.navMenuItems()
+	menuLen := len(menuItems)
 	switch msg.String() {
 	case "ctrl+x":
 		m.toggleExpandedView()
 		return nil
-	case "ctrl+c":
-		m.navBrowser.visible = false
-		return m.quit()
 	case "up", "k":
 		if m.navBrowser.cursor > 0 {
 			m.navBrowser.cursor--
-		} else {
-			m.navBrowser.cursor = menuItems - 1
+		} else if menuLen > 0 {
+			m.navBrowser.cursor = menuLen - 1
 		}
 	case "down", "j":
-		if m.navBrowser.cursor < menuItems-1 {
+		if m.navBrowser.cursor < menuLen-1 {
 			m.navBrowser.cursor++
 		} else {
 			m.navBrowser.cursor = 0
 		}
 	case "enter", "l", "right":
-		switch m.navBrowser.cursor {
-		case 0: // By Album
-			ab, ok := m.navBrowser.prov.(provider.AlbumBrowser)
-			if !ok {
-				return nil
-			}
-			m.navBrowser.mode = navBrowseModeByAlbum
-			m.navBrowser.screen = navBrowseScreenList
-			m.navBrowser.cursor = 0
-			m.navBrowser.scroll = 0
-			m.navBrowser.albums = nil
-			m.navBrowser.albumLoading = true
-			m.navBrowser.albumDone = false
-			m.navBrowser.loading = false
-			return fetchNavAlbumListCmd(ab, m.navBrowser.sortType, 0)
-		case 1: // By Artist
-			ab, ok := m.navBrowser.prov.(provider.ArtistBrowser)
-			if !ok {
-				return nil
-			}
-			m.navBrowser.mode = navBrowseModeByArtist
-			m.navBrowser.screen = navBrowseScreenList
-			m.navBrowser.cursor = 0
-			m.navBrowser.scroll = 0
-			m.navBrowser.artists = nil
-			m.navBrowser.loading = true
-			return fetchNavArtistsCmd(ab)
-		case 2: // By Artist / Album
-			ab, ok := m.navBrowser.prov.(provider.ArtistBrowser)
-			if !ok {
-				return nil
-			}
-			m.navBrowser.mode = navBrowseModeByArtistAlbum
-			m.navBrowser.screen = navBrowseScreenList
-			m.navBrowser.cursor = 0
-			m.navBrowser.scroll = 0
-			m.navBrowser.artists = nil
-			m.navBrowser.loading = true
-			return fetchNavArtistsCmd(ab)
+		if m.navBrowser.cursor >= 0 && m.navBrowser.cursor < menuLen {
+			return m.openNavBrowserAt(m.navBrowser.prov, menuItems[m.navBrowser.cursor].mode)
 		}
 	case "esc", "N", "backspace", "b":
+		m.cancelNavRequests()
 		m.navBrowser.visible = false
 	}
 	return nil
@@ -165,18 +186,25 @@ func (m *Model) handleNavByArtistAlbumKey(msg tea.KeyPressMsg) tea.Cmd {
 	return nil
 }
 
-// handleNavArtistListKey handles the artist list screen.
-func (m *Model) handleNavArtistListKey(msg tea.KeyPressMsg) tea.Cmd {
-	// Determine effective list length (filtered or full).
-	listLen := len(m.navBrowser.artists)
-	if len(m.navBrowser.searchIdx) > 0 {
+func (m *Model) handleNavByGenreKey(msg tea.KeyPressMsg) tea.Cmd {
+	switch m.navBrowser.screen {
+	case navBrowseScreenList:
+		return m.handleNavGenreListKey(msg)
+	case navBrowseScreenAlbums:
+		return m.handleNavGenreSortKey(msg)
+	case navBrowseScreenTracks:
+		return m.handleNavTrackListKey(msg)
+	}
+	return nil
+}
+
+func (m *Model) handleNavGenreListKey(msg tea.KeyPressMsg) tea.Cmd {
+	listLen := len(m.navBrowser.genres)
+	if m.navBrowser.search != "" {
 		listLen = len(m.navBrowser.searchIdx)
 	}
 
 	switch msg.String() {
-	case "ctrl+c":
-		m.navBrowser.visible = false
-		return m.quit()
 	case "up", "k":
 		if m.navBrowser.cursor > 0 {
 			m.navBrowser.cursor--
@@ -192,7 +220,140 @@ func (m *Model) handleNavArtistListKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		m.navMaybeAdjustScroll()
 	case "enter", "l", "right":
-		if m.navBrowser.loading || len(m.navBrowser.artists) == 0 {
+		genre, ok := m.selectedNavGenre()
+		if m.navBrowser.loading || !ok {
+			return nil
+		}
+		browser := m.navGenreBrowser()
+		if browser == nil {
+			return nil
+		}
+		m.navBrowser.selGenre = genre
+		m.navBrowser.genreSorts = browser.GenreSortTypes()
+		m.navBrowser.screen = navBrowseScreenAlbums
+		m.navClearSearch()
+	case "f":
+		genre, ok := m.selectedNavGenre()
+		if m.navBrowser.loading || !ok {
+			return nil
+		}
+		browser, ok := m.navGenreBrowser().(provider.GenreFavoriteToggler)
+		if !ok {
+			return nil
+		}
+		favorite, err := browser.ToggleGenreFavorite(genre.ID)
+		if err != nil {
+			m.status.Errorf(statusTTLDefault, "Genre favorite save failed: %s", err)
+			return nil
+		}
+		rawIdx := m.selectedNavRawIndex(len(m.navBrowser.genres))
+		m.navBrowser.genres[rawIdx].Favorite = favorite
+		providerName := m.navBrowser.prov.Name()
+		if favorite {
+			m.status.Showf(statusTTLDefault, "★ Added %s to %s favorites", genre.Name, providerName)
+		} else {
+			m.status.Showf(statusTTLDefault, "☆ Removed %s from %s favorites", genre.Name, providerName)
+		}
+		if m.provider != nil && m.provider == m.navBrowser.prov {
+			return m.fetchProviderPlaylists()
+		}
+	case "esc", "h", "left", "backspace":
+		m.navBackFromRoot()
+	}
+	return nil
+}
+
+func (m *Model) handleNavGenreSortKey(msg tea.KeyPressMsg) tea.Cmd {
+	listLen := len(m.navBrowser.genreSorts)
+	if m.navBrowser.search != "" {
+		listLen = len(m.navBrowser.searchIdx)
+	}
+	switch msg.String() {
+	case "up", "k":
+		if m.navBrowser.cursor > 0 {
+			m.navBrowser.cursor--
+		} else if listLen > 0 {
+			m.navBrowser.cursor = listLen - 1
+		}
+		m.navMaybeAdjustScroll()
+	case "down", "j":
+		if m.navBrowser.cursor < listLen-1 {
+			m.navBrowser.cursor++
+		} else if listLen > 0 {
+			m.navBrowser.cursor = 0
+		}
+		m.navMaybeAdjustScroll()
+	case "enter", "l", "right":
+		if listLen == 0 {
+			return nil
+		}
+		rawIdx := m.selectedNavRawIndex(len(m.navBrowser.genreSorts))
+		if rawIdx < 0 {
+			return nil
+		}
+		browser := m.navGenreBrowser()
+		if browser == nil {
+			return nil
+		}
+		m.navBrowser.selGenreSort = m.navBrowser.genreSorts[rawIdx]
+		m.navBrowser.loading = true
+		m.navClearSearchKeepingCursor(rawIdx)
+		return fetchNavGenreTracksCmd(browser, m.navBrowser.selGenre.ID, m.navBrowser.selGenreSort.ID, m.nextNavRequest())
+	case "esc", "h", "left", "backspace":
+		m.cancelNavRequests()
+		m.navClearSearch()
+		m.navBrowser.screen = navBrowseScreenList
+	}
+	return nil
+}
+
+func (m Model) selectedNavRawIndex(rawLen int) int {
+	idx := m.navBrowser.cursor
+	if m.navBrowser.search != "" {
+		if idx < 0 || idx >= len(m.navBrowser.searchIdx) {
+			return -1
+		}
+		idx = m.navBrowser.searchIdx[idx]
+	}
+	if idx < 0 || idx >= rawLen {
+		return -1
+	}
+	return idx
+}
+
+func (m Model) selectedNavGenre() (provider.GenreInfo, bool) {
+	idx := m.selectedNavRawIndex(len(m.navBrowser.genres))
+	if idx < 0 {
+		return provider.GenreInfo{}, false
+	}
+	return m.navBrowser.genres[idx], true
+}
+
+// handleNavArtistListKey handles the artist list screen.
+func (m *Model) handleNavArtistListKey(msg tea.KeyPressMsg) tea.Cmd {
+	// Determine effective list length (filtered or full).
+	listLen := len(m.navBrowser.artists)
+	if m.navBrowser.search != "" {
+		listLen = len(m.navBrowser.searchIdx)
+	}
+
+	switch msg.String() {
+	case "up", "k":
+		if m.navBrowser.cursor > 0 {
+			m.navBrowser.cursor--
+		} else if listLen > 0 {
+			m.navBrowser.cursor = listLen - 1
+		}
+		m.navMaybeAdjustScroll()
+	case "down", "j":
+		if m.navBrowser.cursor < listLen-1 {
+			m.navBrowser.cursor++
+		} else if listLen > 0 {
+			m.navBrowser.cursor = 0
+		}
+		m.navMaybeAdjustScroll()
+	case "enter", "l", "right":
+		if m.navBrowser.loading || listLen == 0 {
 			return nil
 		}
 		ab, ok := m.navBrowser.prov.(provider.ArtistBrowser)
@@ -201,7 +362,7 @@ func (m *Model) handleNavArtistListKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		// Resolve raw index (filtered or direct).
 		rawIdx := m.navBrowser.cursor
-		if len(m.navBrowser.searchIdx) > 0 && m.navBrowser.cursor < len(m.navBrowser.searchIdx) {
+		if m.navBrowser.search != "" && m.navBrowser.cursor < len(m.navBrowser.searchIdx) {
 			rawIdx = m.navBrowser.searchIdx[m.navBrowser.cursor]
 		}
 		artist := m.navBrowser.artists[rawIdx]
@@ -215,15 +376,12 @@ func (m *Model) handleNavArtistListKey(msg tea.KeyPressMsg) tea.Cmd {
 			m.navBrowser.cursor = 0
 			m.navBrowser.scroll = 0
 			m.navClearSearch()
-			return fetchNavArtistAlbumsCmd(ab, artist.ID)
+			return fetchNavArtistAlbumsCmd(ab, artist.ID, m.nextNavRequest())
 		}
-		m.navClearSearch()
+		m.navClearSearchKeepingCursor(rawIdx)
 		return m.fetchNavArtistAllTracksCmd(ab, artist.ID)
 	case "esc", "h", "left", "backspace":
-		// Back to menu.
-		m.navClearSearch()
-		m.navBrowser.mode = navBrowseModeMenu
-		m.navBrowser.screen = navBrowseScreenList
+		m.navBackFromRoot()
 	}
 	return nil
 }
@@ -233,14 +391,11 @@ func (m *Model) handleNavArtistListKey(msg tea.KeyPressMsg) tea.Cmd {
 func (m *Model) handleNavAlbumListKey(msg tea.KeyPressMsg, artistAlbums bool) tea.Cmd {
 	// Determine effective list length (filtered or full).
 	listLen := len(m.navBrowser.albums)
-	if len(m.navBrowser.searchIdx) > 0 {
+	if m.navBrowser.search != "" {
 		listLen = len(m.navBrowser.searchIdx)
 	}
 
 	switch msg.String() {
-	case "ctrl+c":
-		m.navBrowser.visible = false
-		return m.quit()
 	case "up", "k":
 		if m.navBrowser.cursor > 0 {
 			m.navBrowser.cursor--
@@ -253,10 +408,10 @@ func (m *Model) handleNavAlbumListKey(msg tea.KeyPressMsg, artistAlbums bool) te
 			m.navBrowser.cursor++
 			m.navMaybeAdjustScroll()
 			// Lazy-load next page: only trigger on the raw (unfiltered) list.
-			if !artistAlbums && len(m.navBrowser.searchIdx) == 0 && !m.navBrowser.albumLoading && !m.navBrowser.albumDone && m.navBrowser.cursor >= len(m.navBrowser.albums)-10 {
+			if !artistAlbums && m.navBrowser.search == "" && !m.navBrowser.albumLoading && !m.navBrowser.albumDone && m.navBrowser.cursor >= len(m.navBrowser.albums)-10 {
 				if ab, ok := m.navBrowser.prov.(provider.AlbumBrowser); ok {
 					m.navBrowser.albumLoading = true
-					return fetchNavAlbumListCmd(ab, m.navBrowser.sortType, len(m.navBrowser.albums))
+					return fetchNavAlbumListCmd(ab, m.navBrowser.sortType, len(m.navBrowser.albums), m.nextNavRequest())
 				}
 			}
 		} else if listLen > 0 {
@@ -264,22 +419,31 @@ func (m *Model) handleNavAlbumListKey(msg tea.KeyPressMsg, artistAlbums bool) te
 			m.navMaybeAdjustScroll()
 		}
 	case "enter", "l", "right":
-		if (m.navBrowser.loading && !artistAlbums) || len(m.navBrowser.albums) == 0 {
+		if (m.navBrowser.loading && !artistAlbums) || listLen == 0 {
 			return nil
 		}
 		// Resolve raw index (filtered or direct).
 		rawIdx := m.navBrowser.cursor
-		if len(m.navBrowser.searchIdx) > 0 && m.navBrowser.cursor < len(m.navBrowser.searchIdx) {
+		if m.navBrowser.search != "" && m.navBrowser.cursor < len(m.navBrowser.searchIdx) {
 			rawIdx = m.navBrowser.searchIdx[m.navBrowser.cursor]
 		}
 		album := m.navBrowser.albums[rawIdx]
+		l, ok := m.navBrowser.prov.(provider.AlbumTrackLoader)
+		if !ok {
+			return nil
+		}
 		m.navBrowser.selAlbum = album
 		m.navBrowser.loading = true
-		m.navClearSearch()
-		if l, ok := m.navBrowser.prov.(provider.AlbumTrackLoader); ok {
-			return fetchNavAlbumTracksCmd(l, album.ID)
+		m.navClearSearchKeepingCursor(rawIdx)
+		return fetchNavAlbumTracksCmd(l, album.ID, m.nextNavRequest())
+	case "f":
+		if m.navBrowser.loading || m.navBrowser.albumLoading {
+			return nil
 		}
-		return nil
+		idx := m.selectedNavRawIndex(len(m.navBrowser.albums))
+		if idx >= 0 && m.toggleFavorite(m.navBrowser.prov, m.navBrowser.albums[idx].ID) && m.isActiveProvider(m.navBrowser.prov.Name()) {
+			return m.fetchProviderPlaylists()
+		}
 	case "s":
 		if artistAlbums {
 			return nil // Sort only applies to global album list.
@@ -297,20 +461,39 @@ func (m *Model) handleNavAlbumListKey(msg tea.KeyPressMsg, artistAlbums bool) te
 		m.navClearSearch()
 		if saver, ok := m.navBrowser.prov.(provider.AlbumSortSaver); ok {
 			if err := saver.SaveAlbumSort(m.navBrowser.sortType); err != nil {
-				m.status.Showf(statusTTLDefault, "Sort save failed: %s", err)
+				m.status.Errorf(statusTTLDefault, "Sort save failed: %s", err)
 			}
 		}
-		return fetchNavAlbumListCmd(ab, m.navBrowser.sortType, 0)
+		return fetchNavAlbumListCmd(ab, m.navBrowser.sortType, 0, m.nextNavRequest())
 	case "esc", "h", "left", "backspace":
-		m.navClearSearch()
 		if artistAlbums {
+			m.cancelNavRequests()
+			m.navClearSearch()
+			if m.navBrowser.directTrackJump {
+				m.navBrowser.directTrackJump = false
+				m.navBrowser.visible = false
+				return nil
+			}
 			// Back to artist list.
 			m.navBrowser.screen = navBrowseScreenList
 		} else {
-			// Back to menu.
-			m.navBrowser.mode = navBrowseModeMenu
-			m.navBrowser.screen = navBrowseScreenList
+			m.navBackFromRoot()
 		}
+	}
+	return nil
+}
+
+// handleNavReplacePromptKey answers the "Replace current queue?" prompt.
+// Enter replaces the queue, Esc or R cancels, and other keys do nothing.
+func (m *Model) handleNavReplacePromptKey(msg tea.KeyPressMsg) tea.Cmd {
+	switch msg.String() {
+	case "enter":
+		m.navBrowser.confirmReplace = false
+		return m.replacePlaylistFromNav()
+	case "esc", "R":
+		m.navBrowser.confirmReplace = false
+	default:
+		m.status.Show("Enter confirms replace, Esc cancels.", statusTTLShort)
 	}
 	return nil
 }
@@ -319,18 +502,15 @@ func (m *Model) handleNavAlbumListKey(msg tea.KeyPressMsg, artistAlbums bool) te
 func (m *Model) handleNavTrackListKey(msg tea.KeyPressMsg) tea.Cmd {
 	// Determine effective list length (filtered or full).
 	listLen := len(m.navBrowser.tracks)
-	if len(m.navBrowser.searchIdx) > 0 {
+	if m.navBrowser.search != "" {
 		listLen = len(m.navBrowser.searchIdx)
 	}
 
 	switch msg.String() {
 	case "ctrl+h":
-		m.toggleAlbumHeadersManual()
+		m.navBrowser.showAlbumHeaders = !m.navBrowser.showAlbumHeaders
 		m.navMaybeAdjustScroll()
 		return nil
-	case "ctrl+c":
-		m.navBrowser.visible = false
-		return m.quit()
 	case "up", "k":
 		if m.navBrowser.cursor > 0 {
 			m.navBrowser.cursor--
@@ -348,33 +528,18 @@ func (m *Model) handleNavTrackListKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "enter":
 		// Play the highlighted track immediately, then enqueue everything from
 		// that position to the end of the list (capped at 500 total tracks).
-		if len(m.navBrowser.tracks) == 0 {
+		if listLen == 0 {
 			return nil
 		}
-		rawIdx := m.navBrowser.cursor
-		if len(m.navBrowser.searchIdx) > 0 && m.navBrowser.cursor < len(m.navBrowser.searchIdx) {
-			rawIdx = m.navBrowser.searchIdx[m.navBrowser.cursor]
-		}
-		if rawIdx < len(m.navBrowser.tracks) {
+		tracks := m.navPlaybackTracks()
+		if index := m.navBrowser.cursor; index >= 0 && index < len(tracks) {
 			const maxAdd = 500
-			m.player.Stop()
+			m.stopPlayback()
 			m.player.ClearPreload()
 
-			var toAdd []playlist.Track
-			if len(m.navBrowser.searchIdx) > 0 {
-				for j := m.navBrowser.cursor; j < len(m.navBrowser.searchIdx) && len(toAdd) < maxAdd; j++ {
-					toAdd = append(toAdd, m.navBrowser.tracks[m.navBrowser.searchIdx[j]])
-				}
-			} else {
-				for i := rawIdx; i < len(m.navBrowser.tracks) && len(toAdd) < maxAdd; i++ {
-					toAdd = append(toAdd, m.navBrowser.tracks[i])
-				}
-			}
+			toAdd := tracks[index:min(index+maxAdd, len(tracks))]
 
-			m.playlist.Add(toAdd...)
-			m.loadedPlaylist = ""
-			m.addToHeaderState(toAdd)
-			newIdx := m.playlist.Len() - len(toAdd)
+			newIdx := m.appendTracks(toAdd...)
 			m.playlist.SetIndex(newIdx)
 			m.plCursor = newIdx
 			m.adjustScroll()
@@ -383,81 +548,47 @@ func (m *Model) handleNavTrackListKey(msg tea.KeyPressMsg) tea.Cmd {
 			} else {
 				m.status.Showf(statusTTLMedium, "Playing: %s", toAdd[0].DisplayName())
 			}
-			cmd := m.playCurrentTrack()
-			m.notifyPlayback()
-			return cmd
+			return m.playCurrentTrack()
 		}
 	case "R":
-		// Replace playlist with all displayed tracks and close browser.
-		tracks := m.navBrowser.tracks
-		if len(m.navBrowser.searchIdx) > 0 {
-			filtered := make([]playlist.Track, 0, len(m.navBrowser.searchIdx))
-			for _, i := range m.navBrowser.searchIdx {
-				filtered = append(filtered, m.navBrowser.tracks[i])
-			}
-			tracks = filtered
+		if m.playlist.Len() > 0 {
+			m.navBrowser.confirmReplace = true
+			return nil
 		}
-		if len(tracks) > 0 {
-			m.player.Stop()
-			m.player.ClearPreload()
-			m.resetYTDLBatch()
-			m.playlist.Replace(tracks)
-			m.loadedPlaylist = ""
-			m.setHeaderStateFromTracks(tracks)
-			m.plCursor = 0
-			m.plScroll = 0
-			m.playlist.SetIndex(0)
-			m.focus = focusPlaylist
-			m.navBrowser.visible = false
-			cmd := m.playCurrentTrack()
-			m.notifyPlayback()
-			return cmd
-		}
+		return m.replacePlaylistFromNav()
 	case "a":
 		// Append all displayed tracks to the playlist (keep current playback).
-		tracks := m.navBrowser.tracks
-		if len(m.navBrowser.searchIdx) > 0 {
-			filtered := make([]playlist.Track, 0, len(m.navBrowser.searchIdx))
-			for _, i := range m.navBrowser.searchIdx {
-				filtered = append(filtered, m.navBrowser.tracks[i])
-			}
-			tracks = filtered
-		}
+		tracks := m.navPlaybackTracks()
 		if len(tracks) > 0 {
-			wasEmpty := m.playlist.Len() == 0
-			m.playlist.Add(tracks...)
-			m.loadedPlaylist = ""
-			m.addToHeaderState(tracks)
+			start := m.appendTracks(tracks...)
 			m.status.Showf(statusTTLMedium, "Added %d tracks", len(tracks))
-			if wasEmpty || !m.player.IsPlaying() {
-				m.playlist.SetIndex(0)
-				cmd := m.playCurrentTrack()
-				m.notifyPlayback()
-				return cmd
+			if m.idleForNewTrack() {
+				m.playlist.SetIndex(start)
+				m.plCursor = start
+				m.adjustScroll()
+				return m.playCurrentTrack()
 			}
 		}
 	case "q":
 		// Add the highlighted track and queue it to play next.
-		if len(m.navBrowser.tracks) == 0 {
+		if listLen == 0 {
 			return nil
 		}
-		rawIdx := m.navBrowser.cursor
-		if len(m.navBrowser.searchIdx) > 0 && m.navBrowser.cursor < len(m.navBrowser.searchIdx) {
-			rawIdx = m.navBrowser.searchIdx[m.navBrowser.cursor]
-		}
-		if rawIdx < len(m.navBrowser.tracks) {
-			t := m.navBrowser.tracks[rawIdx]
-			m.playlist.Add(t)
-			m.loadedPlaylist = ""
-			m.addToHeaderState([]playlist.Track{t})
-			newIdx := m.playlist.Len() - 1
+		tracks := m.navPlaybackTracks()
+		if index := m.navBrowser.cursor; index >= 0 && index < len(tracks) {
+			t := tracks[index]
+			newIdx := m.appendTracks(t)
 			m.playlist.Queue(newIdx)
+			m.normalizeQueueOverlay()
 			m.status.Showf(statusTTLMedium, "Queued: %s", t.DisplayName())
-			if !m.player.IsPlaying() {
-				cmd := m.nextTrack()
-				m.notifyPlayback()
-				return cmd
+			if m.idleForNewTrack() {
+				return m.nextTrack()
 			}
+			return m.rearmStalePreload()
+		}
+	case "f":
+		if idx := m.selectedNavRawIndex(len(m.navBrowser.tracks)); idx >= 0 {
+			return m.favoriteTrackKey(m.navBrowser.tracks[idx])
 		}
 	case "esc", "h", "left", "backspace":
 		// Navigate back one level depending on the mode and how we got here.
@@ -471,9 +602,47 @@ func (m *Model) handleNavTrackListKey(msg tea.KeyPressMsg) tea.Cmd {
 			m.navBrowser.screen = navBrowseScreenList
 		case navBrowseModeByArtistAlbum:
 			m.navBrowser.screen = navBrowseScreenAlbums
+		case navBrowseModeByGenre:
+			m.navBrowser.screen = navBrowseScreenAlbums
 		}
 	}
 	return nil
+}
+
+func (m *Model) navDisplayedTracks() []playlist.Track {
+	if m.navBrowser.search == "" {
+		return m.navBrowser.tracks
+	}
+	tracks := make([]playlist.Track, 0, len(m.navBrowser.searchIdx))
+	for _, i := range m.navBrowser.searchIdx {
+		if i < 0 || i >= len(m.navBrowser.tracks) {
+			continue
+		}
+		tracks = append(tracks, m.navBrowser.tracks[i])
+	}
+	return tracks
+}
+
+func (m *Model) navPlaybackTracks() []playlist.Track {
+	tracks := m.navDisplayedTracks()
+	if m.resumeSaver != nil {
+		tracks = playlist.WithPlaybackContext(tracks)
+	}
+	return tracks
+}
+
+// replacePlaylistFromNav discards the live queue. Its caller confirms whenever
+// that queue is non-empty because this browser replacement has no undo snapshot.
+func (m *Model) replacePlaylistFromNav() tea.Cmd {
+	tracks := m.navDisplayedTracks()
+	if len(tracks) == 0 {
+		return nil
+	}
+	m.cancelNavRequests()
+	m.navBrowser.visible = false
+	m.replaceQueue(tracks)
+	m.status.Successf(statusTTLDefault, "Replaced queue with %d tracks", len(tracks))
+	return m.playCurrentTrack()
 }
 
 // handleNavSearchKey handles key input while the nav search bar is open.
@@ -484,22 +653,32 @@ func (m *Model) handleNavSearchKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	case tea.KeyEnter:
 		m.navBrowser.searching = false
-		return nil
-	case tea.KeyBackspace, tea.KeyDelete:
-		if m.navBrowser.search != "" {
-			m.navBrowser.search = removeLastRune(m.navBrowser.search)
-			m.navBrowser.cursor = 0
-			m.navBrowser.scroll = 0
-			m.navUpdateSearch()
+		if m.navBrowser.mode == navBrowseModeByGenre && m.navBrowser.screen == navBrowseScreenList {
+			query := strings.TrimSpace(m.navBrowser.search)
+			searcher, ok := m.navGenreBrowser().(provider.GenreSearcher)
+			if ok && query != "" {
+				m.navBrowser.genreQuery = query
+				m.navBrowser.search = ""
+				m.navBrowser.searchIdx = nil
+				m.navBrowser.genres = nil
+				m.navBrowser.cursor = 0
+				m.navBrowser.scroll = 0
+				m.navBrowser.loading = true
+				gen := m.nextNavRequest()
+				ctx, cancel := m.newNavContext()
+				return fetchNavGenreSearchCmd(ctx, cancel, searcher, query, gen)
+			}
 		}
 		return nil
 	}
-	if len(msg.Text) > 0 {
-		m.navBrowser.search += msg.Text
-		m.navBrowser.cursor = 0
-		m.navBrowser.scroll = 0
-		m.navUpdateSearch()
+	if msg.Code == tea.KeySpace && msg.Text == "" {
+		m.insertText("nav-search", &m.navBrowser.search, " ")
+	} else if !m.editText("nav-search", &m.navBrowser.search, msg) {
+		return nil
 	}
+	m.navBrowser.cursor = 0
+	m.navBrowser.scroll = 0
+	m.navUpdateSearch()
 	return nil
 }
 
@@ -518,11 +697,27 @@ func navNextSort(s string, types []provider.SortType) string {
 
 // navMaybeAdjustScroll keeps navCursor visible within the rendered list window.
 func (m *Model) navMaybeAdjustScroll() {
-	visible := m.navVisible()
-	if m.navBrowser.cursor < m.navBrowser.scroll {
-		m.navBrowser.scroll = m.navBrowser.cursor
+	visible := m.effectivePlaylistVisible()
+	if m.navView() == navViewTracks && m.navBrowser.search == "" && m.navBrowser.showAlbumHeaders {
+		clampScroll(&m.navBrowser.cursor, &m.navBrowser.scroll, len(m.navBrowser.tracks), visible)
+		m.navBrowser.scroll = m.fitHeaderScroll(m.navBrowser.tracks, m.navBrowser.scroll, m.navBrowser.cursor, visible, true)
+		return
 	}
-	if m.navBrowser.cursor >= m.navBrowser.scroll+visible {
-		m.navBrowser.scroll = m.navBrowser.cursor - visible + 1
+	count := len(m.navMenuItems())
+	switch m.navView() {
+	case navViewArtists:
+		count = len(m.navBrowser.artists)
+	case navViewAlbums:
+		count = len(m.navBrowser.albums)
+	case navViewTracks:
+		count = len(m.navBrowser.tracks)
+	case navViewGenres:
+		count = len(m.navBrowser.genres)
+	case navViewGenreSorts:
+		count = len(m.navBrowser.genreSorts)
 	}
+	if m.navBrowser.search != "" {
+		count = len(m.navBrowser.searchIdx)
+	}
+	clampScroll(&m.navBrowser.cursor, &m.navBrowser.scroll, count, visible)
 }

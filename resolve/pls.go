@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,9 +15,11 @@ import (
 
 // plsEntry holds a single parsed PLS entry.
 type plsEntry struct {
-	Num   int
-	File  string
-	Title string
+	Num       int
+	File      string
+	Title     string
+	Length    int
+	HasLength bool
 }
 
 // parsePLS reads a PLS (INI-style) playlist and returns entries sorted by number.
@@ -32,10 +35,17 @@ type plsEntry struct {
 func parsePLS(r io.Reader) ([]plsEntry, error) {
 	files := map[int]string{}
 	titles := map[int]string{}
+	lengths := map[int]int{}
 
 	scanner := bufio.NewScanner(r)
+	firstLine := true
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		line := scanner.Text()
+		if firstLine {
+			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+			firstLine = false
+		}
+		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "[") || strings.HasPrefix(line, ";") {
 			continue
 		}
@@ -56,6 +66,12 @@ func parsePLS(r io.Reader) ([]plsEntry, error) {
 			if n, err := strconv.Atoi(key[5:]); err == nil {
 				titles[n] = val
 			}
+		case strings.HasPrefix(lower, "length"):
+			if n, err := strconv.Atoi(key[6:]); err == nil {
+				if length, err := strconv.Atoi(val); err == nil {
+					lengths[n] = length
+				}
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -74,27 +90,46 @@ func parsePLS(r io.Reader) ([]plsEntry, error) {
 
 	entries := make([]plsEntry, 0, len(nums))
 	for _, n := range nums {
+		length, hasLength := lengths[n]
 		entries = append(entries, plsEntry{
-			Num:   n,
-			File:  files[n],
-			Title: titles[n],
+			Num:       n,
+			File:      files[n],
+			Title:     titles[n],
+			Length:    length,
+			HasLength: hasLength,
 		})
 	}
 	return entries, nil
 }
 
 // plsEntriesToTracks converts parsed PLS entries to playlist tracks.
-// Radio PLS files list multiple mirror servers for the same stream;
-// when all entries are stream URLs we collapse them to a single track
-// using the first URL (matching VLC/Winamp behavior).
+// Radio PLS files list multiple mirror servers for the same stream. Explicit
+// negative lengths or matching "(#N)" titles identify mirrors that should be
+// collapsed to the first URL (matching VLC/Winamp behavior).
 func plsEntriesToTracks(entries []plsEntry) []playlist.Track {
-	if allStreams(entries) {
+	return plsEntriesToTracksWithOptions(entries, true)
+}
+
+// remotePLSEntriesToTracks converts filtered remote PLS entries without local file reads.
+func remotePLSEntriesToTracks(entries []plsEntry) []playlist.Track {
+	return plsEntriesToTracksWithOptions(entries, false)
+}
+
+func plsEntriesToTracksWithOptions(entries []plsEntry, allowLocalFS bool) []playlist.Track {
+	trackFromPath := playlist.TrackFromPath
+	if !allowLocalFS {
+		trackFromPath = remoteTrackFromPath
+	}
+
+	if radioMirrors(entries) {
 		e := entries[0]
 		title := e.Title
 		// Strip the mirror suffix like "(#1)" from radio station titles.
 		title = stripMirrorSuffix(title)
 		if title == "" {
-			return []playlist.Track{playlist.TrackFromPath(e.File)}
+			track := trackFromPath(e.File)
+			track.Realtime = true
+			return []playlist.Track{track}
 		}
 		return []playlist.Track{{
 			Path:     e.File,
@@ -106,17 +141,57 @@ func plsEntriesToTracks(entries []plsEntry) []playlist.Track {
 
 	tracks := make([]playlist.Track, 0, len(entries))
 	for _, e := range entries {
+		isURL := playlist.IsURL(e.File)
+		if !isURL {
+			scheme := URIScheme(e.File)
+			isURL = scheme == "http" || scheme == "https"
+		}
+		realtime := isURL && e.HasLength && e.Length < 0
 		if e.Title != "" {
 			tracks = append(tracks, playlist.Track{
-				Path:   e.File,
-				Title:  e.Title,
-				Stream: playlist.IsURL(e.File),
+				Path:         e.File,
+				Title:        e.Title,
+				Stream:       isURL,
+				Realtime:     realtime,
+				DurationSecs: max(e.Length, 0),
 			})
 		} else {
-			tracks = append(tracks, playlist.TrackFromPath(e.File))
+			track := trackFromPath(e.File)
+			track.Realtime = realtime
+			track.DurationSecs = max(e.Length, 0)
+			tracks = append(tracks, track)
 		}
 	}
 	return tracks
+}
+
+func radioMirrors(entries []plsEntry) bool {
+	if !allStreams(entries) {
+		return false
+	}
+	allIndefinite := true
+	for _, entry := range entries {
+		if entry.HasLength && entry.Length >= 0 {
+			return false
+		}
+		allIndefinite = allIndefinite && entry.HasLength && entry.Length < 0
+	}
+	if allIndefinite {
+		return true
+	}
+	if len(entries) < 2 {
+		return false
+	}
+	name := stripMirrorSuffix(entries[0].Title)
+	if name == "" || name == entries[0].Title {
+		return false
+	}
+	for _, entry := range entries[1:] {
+		if stripMirrorSuffix(entry.Title) != name || stripMirrorSuffix(entry.Title) == entry.Title {
+			return false
+		}
+	}
+	return true
 }
 
 // allStreams reports whether every PLS entry is an HTTP stream URL.
@@ -151,6 +226,11 @@ func resolveLocalPLS(path string) ([]playlist.Track, error) {
 	entries, err := parsePLS(f)
 	if err != nil {
 		return nil, err
+	}
+	// Relative entries are relative to the playlist's folder, as in M3U.
+	baseDir := filepath.Dir(path)
+	for i, e := range entries {
+		entries[i].File = resolveM3UPath(baseDir, e.File)
 	}
 	return plsEntriesToTracks(entries), nil
 }

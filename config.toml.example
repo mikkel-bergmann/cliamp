@@ -11,6 +11,11 @@ volume = 0
 # Set to false to keep bars visible at low volumes.
 # vis_volume_linked = true
 
+# Visualizer height in rows on a terminal of at least 80x24 (default: 7).
+# Extra rows come out of the playlist below, and the layout shrinks the value
+# when the terminal cannot spare them. Range 1-40.
+# vis_rows = 7
+
 # Repeat mode: "off", "all", or "one"
 repeat = "off"
 
@@ -24,35 +29,91 @@ mono = false
 # Supports environment variables ($HOME) and tilde expansion (~/Music).
 # initial_directory = "~/Music"
 
+# An audio file or direct audio URL to play the first time cliamp opens with
+# nothing else to play. A relative path is taken from the config directory.
+# It plays once on the normal start view, and is given up after three launches
+# where it did not start.
+# cliamp keeps track in welcome_played in the config directory.
+# welcome_track = "~/Music/welcome.mp3"
+
 # Shift+Left/Right seek jump in seconds (6-600)
 seek_large_step_sec = 30
 
+# Lyric timestamp adjustment in milliseconds (-10000 to 10000).
+# Tune with [ and ] while the lyrics overlay is open. Default 0.
+# lyrics_offset_ms = 0
+
 # Advanced audio settings (most users don't need to change these)
 # sample_rate = 0          # 0=auto-detect, or 22050/44100/48000/96000/192000
-# buffer_ms = 100          # speaker buffer in ms (50-500)
+# buffer_ms = 250          # speaker buffer in ms (50-5000; try 2000 for unstable radio streams)
 # resample_quality = 4     # 1-4, where 4 is best
 # bit_depth = 16           # 16 or 32 (for FFmpeg-decoded formats)
 
+# Audio output device name. Empty uses the system default output.
+# Run "cliamp --audio-device list" and copy a name from the second column.
+# Linux sends the stream to it through PipeWire. macOS makes it the default
+# output while cliamp runs. Windows does not use it at startup.
+# audio_device = "alsa_output.usb-FiiO_K5_Pro-00.analog-stereo"
+
 # EQ preset: "Flat", "Rock", "Pop", "Jazz", "Classical",
-#             "Bass Boost", "Treble Boost", "Vocal", "Electronic", "Acoustic"
+#             "Bass Boost", "Treble Boost", "Vocal", "Electronic", "Acoustic",
+#             "Hip-Hop", "R&B", "Loudness", "Late Night", "Podcast",
+#             "Small Speakers"
 # Leave empty or "Custom" to use manual eq values below
 eq_preset = "Flat"
 
 # 10-band EQ gains in dB (range: -12 to 12)
 # Bands: 70Hz, 180Hz, 320Hz, 600Hz, 1kHz, 3kHz, 6kHz, 12kHz, 14kHz, 16kHz
-# Only used when eq_preset is "Custom" or empty
+# Saved Custom curve; applied when eq_preset is "Custom" or empty
 eq = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
-# Default provider on startup: "radio", "navidrome", "spotify", "qobuz", "plex", "jellyfin", "emby", "soundcloud", "netease", or a YouTube provider
-# provider = "radio"
+# Default provider on startup: "cliamp" (the cliamp radio channels), "radio", "podcast", "navidrome", "lyrion", "spotify", "qobuz", "tidal", "ibroadcast", "bandcamp", "plex", "jellyfin", "emby", "soundcloud", "mixcloud", "netease", "yandex", "audiobookshelf", "telegram", or a YouTube provider
+# provider = "cliamp"
 
-# Compact mode: cap UI width at 80 columns (default: fluid/full-width)
-# compact = true
+# Simplified mode: artist/title and time strip without a visualizer or playlist.
+# No visualizer or playback controls are shown.
+# simplified = true
+
+# Hide the key-binding hint bar above the status line. The row is given back to
+# the playlist. Press "?" for the full keymap, or Ctrl+G to toggle the bar.
+# Simplified mode has no hint bar or playlist, so it is unaffected.
+# hide_help_bar = true
+
+# Close the settings pane beside the playlist at the 80x24-and-up layout. The
+# playlist then gets the full frame width, with one row above it showing the
+# source and the volume meter; the EQ, speed, and download readouts are not
+# drawn. The pane is open unless this is set; Ctrl+B toggles it and saves here.
+# hide_settings_pane = true
+
+# Keep the Ctrl+F search results open after q (queue next) or a (append), so
+# several results can be queued from one search. Enter still closes them.
+# keep_search_open = true
+
+# Show read-only metadata below Settings for the highlighted playlist item.
+# Hidden by default; Ctrl+I toggles and saves. Enabling it without room for the
+# section opens full info instead. Closing Settings preserves this preference.
+# show_metadata = false
+
+# Start with the playlist at the expanded height, the state Ctrl+X toggles: the
+# list gets every body row the terminal has left instead of the shorter default.
+# The key keeps working and collapses the view as before.
+# expanded = true
+
+# Empty space around the UI: columns on the left and right (0-10, default 3)
+# and rows above and below (0-5, default 1).
+# padding_horizontal = 3
+# padding_vertical = 1
 
 # UI theme name (check ~/.config/cliamp/themes/ for available themes)
 # theme = "Tokyo Night"
 
-# Visualizer mode: Bars, BarsDot, Rain, BarsOutline, Bricks, Columns, ClassicPeak, Wave, Scatter, Flame, Retro, Pulse, Matrix, Binary, Sakura, Firework, Bubbles, Logo, Terrain, Scope, Heartbeat, Butterfly, Ascii, Firefly, Mosaic, Sand, or None
+# Visualizer mode: Bars, BarsDot, Rain, BarsOutline, Bricks, Columns, ClassicPeak, Wave, Scatter, Flame, Retro, Pulse, Matrix, Binary, Sakura, Firework, Bubbles, Logo, Terrain, Scope, Heartbeat, Butterfly, Ascii, Firefly, Mosaic, Sand, Geyser, ClassicLED, Stereo, Mirror, Omarchy, RedSector, YinYang, Ethereal, or None
+# Mirror draws tapered Braille bars around a persistent horizontal center axis.
+# YinYang koi chase each other across a wide strip, leaving on the right
+# and coming back on the left; taller panels have them circle a lily pad
+# whose lotus opens with the music.
+# Ethereal: Flame-style Braille clouds and stars, with no painted background.
+# Follows terminal colors by default and the selected UI theme; no Omarchy needed.
 # visualizer = "Bars"
 
 # Reduce CPU usage by lowering UI cadence and disabling visualization.
@@ -62,6 +123,19 @@ eq = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 # Logs are written to ~/.config/cliamp/cliamp.log
 # log_level = "info"
 
+# yt-dlp binary to run (default: "yt-dlp" from PATH)
+# Useful when your distribution ships an outdated yt-dlp: install a current
+# one somewhere else and point cliamp at it. CLIAMP_YTDLP overrides this.
+# ytdlp_path = "~/.local/bin/yt-dlp"
+
+# ---
+# Podcasts (always available; no enabled setting, API key, or account)
+# Start with cliamp --provider podcast, or set provider = "podcast" above.
+# Country affects Apple's top 100 chart only, not searches or categories.
+# Default: "us". No location detection. See docs/podcasts.md.
+# [podcast]
+# country = "no"
+
 # ---
 # Spotify (optional)
 # Requires a Spotify Premium account.
@@ -69,19 +143,31 @@ eq = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 # Recommended: register your own Spotify Developer app at
 # developer.spotify.com/dashboard with redirect URI
 # http://127.0.0.1:19872/login, then uncomment the section below with
-# your client_id. You get a private rate-limit quota and your app works
-# for playback, library, and playlists.
+# your client_id. You get a private Web API rate-limit quota for library,
+# playlist, and search requests. Playback is authorized separately with
+# Spotify's built-in identity, so first sign-in completes two steps in one tab.
 # [spotify]
 # client_id = "your-spotify-app-client-id"
 # bitrate = 320
 #
-# Note: apps registered after Nov 27, 2024 in Development Mode can't use
-# /v1/search (Spotify returns "Invalid limit"). Everything else works.
+# Optional: use Spotify Soloist instead of go-librespot for playback. Soloist
+# supports lossless FLAC audio and plays accounts where librespot gets an audio
+# key refusal. Run "cliamp setup spotify" to install and pair Soloist.
+# On Linux with PipeWire, cliamp captures Soloist PCM so EQ and visualizers work.
+# On macOS and Windows, or with soloist_capture = false, Soloist plays directly.
+# backend = "soloist"              # "librespot" (default) or "soloist"
+# soloist_api_key = "${SOLOIST_API_KEY}"
+# soloist_quality = "lossless"     # "normal", "high", "very_high", or "lossless"
+# soloist_device = "cliamp"        # Spotify Connect device name
+# soloist_path = ""                # optional path; blank uses managed install or PATH
+# soloist_capture = true           # Linux PipeWire PCM capture (default: auto)
+#
+# Development Mode limits /v1/search to 10 results per request. cliamp pages
+# automatically with offset, so search works with your own client_id.
 #
 # Alternative: drop client_id to use cliamp's built-in fallback (the
-# librespot keymaster client_id). It still has search access, but the
-# rate-limit quota is shared with every librespot-based client and you
-# may see occasional 429s.
+# librespot keymaster client_id). Its rate-limit quota is shared with every
+# librespot-based client, so you may see occasional 429s.
 
 # ---
 # Qobuz (optional)
@@ -102,6 +188,78 @@ eq = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 # quality = 6
 
 # ---
+# Tidal (optional)
+# Requires a paid Tidal subscription (all paid plans include lossless FLAC).
+#
+# Enable the provider, then run cliamp, select Tidal, and press Enter to
+# sign in. A link.tidal.com URL with a short code is shown (and opened in a
+# browser); approve the device there. Credentials are cached at
+# ~/.config/cliamp/tidal_credentials.json and refreshed silently on later
+# launches. Run "cliamp tidal reset" to clear them.
+# [tidal]
+# enabled = true
+#
+# Stream quality. Default "lossless".
+#   "low"      = 96 kbps AAC
+#   "high"     = 320 kbps AAC
+#   "lossless" = FLAC up to 24-bit/192kHz where available (see note)
+#   "hires"    = same delivery as "lossless"
+# Note: Tidal serves FLAC to this client type only for tracks with a hi-res
+# ("Max") master; other tracks are downgraded to AAC 320 server-side. cliamp
+# shows a footer notice when that happens. See docs/tidal.md.
+# quality = "lossless"
+#
+# cliamp uses built-in fallback OAuth client credentials. Tidal revokes leaked
+# client IDs from time to time; if sign-in fails with a client error, set a
+# fresh pair here without waiting for a cliamp release.
+# client_id = ""
+# client_secret = ""
+
+# ---
+# iBroadcast (optional)
+# Plays the music library of your iBroadcast account.
+#
+# iBroadcast has no shared app for cliamp, so create your own: open
+# media.ibroadcast.com, then Apps, then developer. Pick the Device Code grant
+# type and copy the client_id. Then run cliamp, select iBroadcast, and press
+# Enter to sign in. An oauth.ibroadcast.com URL with a short code is shown
+# (and opened in a browser); approve the device there. Credentials are cached
+# at ~/.config/cliamp/ibroadcast_credentials.json. Run "cliamp ibroadcast
+# reset" to clear them. See docs/ibroadcast.md.
+# [ibroadcast]
+# client_id = "your-ibroadcast-app-client-id"
+#
+# Only when your app needs a secret:
+# client_secret = ""
+#
+# Stream bitrate. Default "128". Free accounts get "128" only.
+#   "128"  = 128 kbps MP3
+#   "96", "192", "256", "320" = MP3 transcoded from your upload (Premium)
+#   "orig" = the file as you uploaded it ("original" also works) (Premium)
+# bitrate = "128"
+
+# ---
+# Bandcamp (optional)
+# Streams your purchased Bandcamp collection via Bandcamp's official
+# Subsonic API (open beta). Generate dedicated Subsonic credentials on
+# bandcamp.com: Fan Settings -> Subsonic -> generate username/password.
+# These are NOT your Bandcamp login. No developer registration needed.
+# See docs/bandcamp.md. Run "cliamp bandcamp probe" for diagnostics.
+# [bandcamp]
+# user = "your-subsonic-username"
+# password = "your-subsonic-password"
+#
+# Optional: API endpoint override (default shown; the beta URL may move).
+# Must be https (plain http only for localhost): credentials travel in the
+# query string of every request.
+# url = "https://bandcamp.com/api/subsonic"
+#
+# Optional: default album browse sort (persisted automatically when you
+# cycle sort with `s` in the browser): "newest", "alphabeticalByName",
+# "alphabeticalByArtist".
+# browse_sort = "newest"
+
+# ---
 # Navidrome / Subsonic server (optional)
 # When configured, cliamp opens the playlist browser on startup and streams
 # tracks directly from your server.
@@ -114,9 +272,32 @@ eq = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 #
 # Album browse sort order for the Navidrome browser (press N to open).
 # Valid values: alphabeticalByName, alphabeticalByArtist, newest, recent,
-#               frequent, starred, byYear, byGenre
+#               frequent, starred, byYear, byGenre, random
 # This is updated automatically when you press [s] inside the browser.
 # browse_sort = alphabeticalByName
+#
+# Stream format: unset lets Navidrome use its per-player transcoding if
+# configured, otherwise the original file. "raw" always requests the original.
+# Other requested formats do not override per-player transcoding.
+# format = "raw"
+
+# ---
+# Lyrion Music Server / LMS (optional)
+# Only `url` is required; add credentials if the server has password
+# protection enabled. Port 9000 is the LMS default — the same port as its web
+# interface, not the 9090 CLI port.
+# These values take precedence over the LYRION_URL / LYRION_USER /
+# LYRION_PASS environment variables when both are present.
+# [lyrion]
+# url      = "http://nas.local:9000"
+# user     = "alice"
+# password = "secret"
+#
+# Tracks and playlists contributed by LMS plugins (Spotty and similar) are not
+# file-backed, so cliamp cannot stream them and hides them by default. Set this
+# to show them anyway, flagged as unplayable and skipped during playback.
+# See docs/lyrion.md.
+# show_unplayable = true
 
 # ---
 # SoundCloud (optional, opt-in)
@@ -130,20 +311,57 @@ eq = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 # cookies_from = "firefox"   # chrome, brave, edge, opera, safari, vivaldi…
 
 # ---
+# Mixcloud (optional, opt-in)
+# Public discovery, show search, the live genre catalogue, genre/tag search,
+# creator jumps, and Latest/Popular charts work with enabled=true. Set username
+# for profile activity, uploads, read-only show favorites,
+# listening history, collections, and followed-creator browsing. A developer
+# OAuth access_token makes /me the account identity and adds Listen Later.
+# cookies_from supplies browser cookies via yt-dlp for cliamp's New Shows GraphQL
+# requests and signed-in playback. yt-dlp handles playback, not feed requests.
+# styles is the local genre-favorites list; toggle it with [f] in Mixcloud's Genres browser.
+# [mixcloud]
+# enabled = true
+# username = "yourname"
+# access_token = "${MIXCLOUD_ACCESS_TOKEN}"
+# cookies_from = "firefox"   # chrome, brave, edge, chromium, opera, safari, vivaldi, whale…
+# styles = ["ambient", "deep-house", "house", "jazz", "techno"]
+# max_items = 100
+
+# ---
 # NetEase Cloud Music (optional, opt-in)
 # Sign in to music.163.com in your browser, then run `cliamp setup` or set
 # cookies_from manually. The provider lists your account playlists, saved
 # playlists, liked songs, and public charts. Playback uses yt-dlp.
+# When yt-dlp cannot read the browser cookies (the DPAPI error on Windows),
+# set cookies_file to an exported Netscape cookies.txt instead of cookies_from.
 # [netease]
 # enabled = true
 # cookies_from = "chrome"
+# cookies_file = "/path/to/cookies.txt"
 # user_id = "optional-account-user-id"
+
+# ---
+# Yandex Music (optional, opt-in)
+# Get a personal OAuth token by opening:
+# https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d
+# The token appears in the address bar after `#access_token=`. The provider
+# lists liked tracks and your playlists. Playback uses direct signed CDN URLs.
+# Without a Yandex Music Plus subscription only low-bitrate previews play.
+# [yandex]
+# enabled = true
+# token = "y0_YourPersonalOAuthToken"
 
 # ---
 # Plex Media Server (optional)
 # [plex]
 # url   = "http://192.168.1.10:32400"
 # token = "xxxxxxxxxxxxxxxxxxxx"
+# Browser sign-in through `cliamp setup` writes these two fields. Do not set
+# them by hand: with both set, cliamp finds the server through plex.tv and
+# ignores url.
+# client_id = "generated-per-installation-id"
+# server_id = "selected-server-id"
 #
 # Restrict to specific music libraries (comma-separated, case-insensitive).
 # When omitted or empty, all music libraries are loaded.
@@ -161,6 +379,23 @@ eq = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 # user_id = "optional-user-id"
 
 # ---
+# YouTube & YouTube Music (optional)
+# Zero OAuth setup: set `cookies_from` to browse your Liked Music, Liked Videos,
+# and account playlists using your browser session without Google Cloud setup.
+# Alternatively, supply your own Google Cloud OAuth client credentials.
+#
+# [ytmusic]
+# cookies_from = "chrome"   # chrome, firefox, brave, edge, safari, opera…
+#
+# Custom OAuth client (optional, overrides cookie-only mode):
+# client_id = "your-google-oauth-client-id"
+# client_secret = "your-google-oauth-client-secret"
+#
+# Resolve full playlists from list= URLs (default true).
+# When false, only the single video is resolved and playlist links are stripped.
+# expand_playlist = true
+
+# ---
 # Emby server (optional)
 # Authenticate either with an API key or with your username/password.
 # user_id is optional and is discovered automatically when omitted.
@@ -170,3 +405,40 @@ eq = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 # password = "secret"
 # token = "optional-api-key"
 # user_id = "optional-user-id"
+
+# ---
+# Audiobookshelf server (optional)
+# Audiobooks and podcasts from your own Audiobookshelf server. Authenticate
+# either with an API key (Settings -> Users -> API Keys) or with your
+# username/password.
+
+# [audiobookshelf]
+# url = "https://abs.example.com"
+# token = "your-api-key"
+# user = "listener"
+# password = "secret"
+#
+# Restrict to specific libraries (default: all).
+# libraries = ["Audiobooks", "Podcasts"]
+
+# ---
+# Telegram user account. The provider browses your own chats and plays the
+# audio documents they hold. It is not a bot: create an application at
+# https://my.telegram.org/apps and use its api_id and api_hash.
+#
+# The first run asks for the login code before the interface starts and stores
+# the session in session_file.
+#
+# [telegram]
+# api_id    = 123456
+# api_hash  = "0123456789abcdef0123456789abcdef"
+# phone     = "+5491100000000"
+# password  = ""                    # only when the account has 2FA
+# chats     = []                    # optional: ids picked with ctrl+p in setup, or usernames; empty = every dialog
+# buffer_mb = 1                     # megabytes buffered before playback starts
+# session_file = "~/.local/share/cliamp/telegram.session"
+
+# Destination for TUI Ctrl+S saves. Empty uses ~/Music/cliamp.
+# Use an absolute path; mount external drives before saving.
+[downloads]
+directory = ""

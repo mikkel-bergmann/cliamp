@@ -1,28 +1,27 @@
-//go:build !windows
-
 package spotify
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
-	"path/filepath"
+	"runtime/debug"
 	"sync"
-	"sync/atomic"
+	"time"
 
 	"github.com/bjarneo/cliamp/applog"
+	"github.com/bjarneo/cliamp/internal/authurl"
 	"github.com/bjarneo/cliamp/internal/browser"
+	"github.com/bjarneo/cliamp/internal/httpclient"
 	"github.com/bjarneo/cliamp/playlist"
 
 	librespot "github.com/devgianlu/go-librespot"
+	"github.com/devgianlu/go-librespot/ap"
 	librespotPlayer "github.com/devgianlu/go-librespot/player"
 	devicespb "github.com/devgianlu/go-librespot/proto/spotify/connectstate/devices"
 	"github.com/devgianlu/go-librespot/session"
@@ -38,47 +37,188 @@ type storedCreds struct {
 	RefreshToken string `json:"refresh_token,omitempty"` // OAuth2 refresh token for silent re-auth
 }
 
-// CallbackPort is the fixed port for the OAuth2 callback server.
-// Must match the redirect URI registered in the Spotify Developer app.
-const CallbackPort = 19872
+const (
+	callbackHost = "127.0.0.1"
 
-// authURLObserver is invoked with the OAuth URL when interactive auth begins.
-// Set via SetAuthURLObserver. Used by the TUI to show the URL when the
-// launched browser doesn't reach the user (containers, headless envs).
-var authURLObserver atomic.Pointer[func(string)]
+	// CallbackPort is the fixed port for the OAuth2 callback server.
+	// Must match the redirect URI registered in the Spotify Developer app.
+	CallbackPort = 19872
+)
+
+func callbackAddress() string {
+	return net.JoinHostPort(callbackHost, fmt.Sprint(CallbackPort))
+}
+
+// webHTTPClient sends Web API, lyrics and OAuth token requests. The timeout
+// stops a stalled connection from blocking its caller without limit.
+var webHTTPClient = httpclient.NewAPI(30 * time.Second)
+
+// oauthContext makes oauth2 send its token requests through webHTTPClient.
+func oauthContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, oauth2.HTTPClient, webHTTPClient)
+}
+
+// authURLObserver receives the OAuth URL when interactive auth begins.
+var authURLObserver authurl.Observer
 
 // SetAuthURLObserver registers a callback invoked once with the OAuth URL at
 // the start of an interactive sign-in. Pass nil to remove.
-func SetAuthURLObserver(fn func(string)) {
-	if fn == nil {
-		authURLObserver.Store(nil)
-		return
-	}
-	authURLObserver.Store(&fn)
-}
+func SetAuthURLObserver(fn func(string)) { authURLObserver.Set(fn) }
 
-func notifyAuthURL(u string) {
-	applog.Info("spotify: sign-in URL: %s", u)
-	if p := authURLObserver.Load(); p != nil {
-		(*p)(u)
-	}
-}
-
-// Session manages a go-librespot session and player for Spotify integration.
+// Session manages a go-librespot session and player (or Web-API-only session
+// when using Spotify Soloist) for Spotify integration.
 type Session struct {
 	mu          sync.RWMutex
+	closed      bool
+	webOnly     bool // true when playback runs through Soloist instead of go-librespot
 	sess        *session.Session
 	player      *librespotPlayer.Player
 	devID       string
 	clientID    string             // Spotify Developer app client ID
 	tokenSource oauth2.TokenSource // auto-refreshing OAuth2 token source
+	web         *http.Client       // Web API and lyrics client, or nil for webHTTPClient
+}
+
+// webClient returns the client for Web API and lyrics requests.
+func (s *Session) webClient() *http.Client {
+	if s.web != nil {
+		return s.web
+	}
+	return webHTTPClient
+}
+
+// chunkStallTimeout bounds how long a chunk request waits for its response
+// headers or for the next bytes of its body. A network path change, such as
+// a VPN that goes up or down, can leave the connection half-open. A read on
+// it then blocks for minutes, and the decoder read that waits for the chunk
+// holds the speaker lock. The timeout cancels the request. librespot retries
+// a request that got no response. A failed body read fails the decoder read,
+// and spotifyStreamer then reopens the stream at the same position.
+const chunkStallTimeout = 10 * time.Second
+
+// errChunkStalled reports a chunk request that got no data for the stall
+// timeout.
+var errChunkStalled = errors.New("spotify: chunk download stalled")
+
+// chunkTransport sends the chunk requests of all streams. It is a clone of
+// http.DefaultTransport, so the proxy settings do not change. A cancelled
+// request does not close its HTTP/2 connection, so a retry can use the same
+// dead connection. The ping health check closes a dead HTTP/2 connection
+// within the stall timeout.
+var chunkTransport = newChunkTransport(chunkStallTimeout)
+
+func newChunkTransport(stall time.Duration) *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: stall / 2, PingTimeout: stall / 2}
+	return tr
+}
+
+type streamContextTransport struct {
+	ctx   context.Context
+	base  http.RoundTripper
+	stall time.Duration
+}
+
+// RoundTrip attaches the stream lifetime to librespot's chunk requests. It
+// cancels a request that gets no response headers within the stall timeout.
+// The response body applies the same timeout to each read.
+func (t streamContextTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(t.ctx)
+	timer := time.AfterFunc(t.stall, func() { cancel(errChunkStalled) })
+	resp, err := t.base.RoundTrip(req.Clone(ctx))
+	timer.Stop()
+	if err != nil {
+		err = t.requestErr(ctx, err)
+		cancel(nil)
+		return nil, err
+	}
+	resp.Body = &stallBody{ReadCloser: resp.Body, t: t, ctx: ctx, cancel: cancel, timer: timer}
+	return resp, nil
+}
+
+// requestErr explains why a chunk request failed. After the stream closes,
+// the error wraps net.ErrClosed, so librespot does not retry the request and
+// a blocked decoder read returns at once.
+func (t streamContextTransport) requestErr(ctx context.Context, err error) error {
+	if t.ctx.Err() != nil {
+		return fmt.Errorf("spotify: stream closed: %w: %w", net.ErrClosed, err)
+	}
+	if errors.Is(context.Cause(ctx), errChunkStalled) {
+		return fmt.Errorf("%w: no data for %v: %w", errChunkStalled, t.stall, err)
+	}
+	return err
+}
+
+// stallBody cancels its chunk request when a read gets no data for the stall
+// timeout.
+type stallBody struct {
+	io.ReadCloser
+	t      streamContextTransport
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	timer  *time.Timer
+}
+
+func (b *stallBody) Read(p []byte) (int, error) {
+	b.timer.Reset(b.t.stall)
+	n, err := b.ReadCloser.Read(p)
+	b.timer.Stop()
+	if err != nil && !errors.Is(err, io.EOF) {
+		err = b.t.requestErr(b.ctx, err)
+	}
+	return n, err
+}
+
+func (b *stallBody) Close() error {
+	b.timer.Stop()
+	err := b.ReadCloser.Close()
+	b.cancel(nil)
+	return err
+}
+
+func newSpotifyStreamHTTPClient(ctx context.Context, transport http.RoundTripper, stall time.Duration) *http.Client {
+	return &http.Client{Transport: streamContextTransport{ctx: ctx, base: transport, stall: stall}}
+}
+
+func awaitSpotifyStream(ctx context.Context, cancel context.CancelFunc, open func() (*librespotPlayer.Stream, error)) (*librespotPlayer.Stream, context.CancelFunc, error) {
+	type result struct {
+		stream *librespotPlayer.Stream
+		err    error
+	}
+
+	// The worker must be able to release Session's read lock after a timeout.
+	results := make(chan result, 1)
+	go func() {
+		// A panic in librespot's stream setup would otherwise take down the
+		// whole process and leave the terminal in raw mode; fail the track instead.
+		defer func() {
+			if r := recover(); r != nil {
+				applog.Error("spotify: stream setup panicked: %v\n%s", r, debug.Stack())
+				results <- result{err: fmt.Errorf("spotify: stream setup failed: %v", r)}
+			}
+		}()
+		stream, err := open()
+		results <- result{stream: stream, err: err}
+	}()
+
+	select {
+	case res := <-results:
+		if res.err != nil {
+			cancel()
+			return nil, nil, res.err
+		}
+		return res.stream, cancel, nil
+	case <-ctx.Done():
+		cancel()
+		return nil, nil, ctx.Err()
+	}
 }
 
 // NewSession creates a go-librespot session, using stored credentials if
 // available, otherwise starting an interactive OAuth2 flow.
 // clientID is the Spotify Developer app client ID for Web API access.
 func NewSession(ctx context.Context, clientID string) (*Session, error) {
-	creds, err := loadCreds()
+	creds, err := credsFile.Load()
 	if err == nil && creds.Username != "" && len(creds.Data) > 0 {
 		s, err := newSessionFromStored(ctx, clientID, creds, false)
 		if err == nil {
@@ -92,11 +232,73 @@ func NewSession(ctx context.Context, clientID string) (*Session, error) {
 // NewSessionSilent is like NewSession but only uses stored credentials.
 // Returns an error if interactive auth is required.
 func NewSessionSilent(ctx context.Context, clientID string) (*Session, error) {
-	creds, err := loadCreds()
+	creds, err := credsFile.Load()
 	if err != nil || creds.Username == "" || len(creds.Data) == 0 {
-		return nil, fmt.Errorf("no stored credentials")
+		return nil, fmt.Errorf("spotify: no stored credentials: %w", playlist.ErrNeedsAuth)
 	}
 	return newSessionFromStored(ctx, clientID, creds, true)
+}
+
+// NewWebAPISessionSilent creates a Web-API-only session using a stored OAuth2
+// refresh token without opening a go-librespot playback connection. Used when
+// Spotify Soloist handles audio playback.
+func NewWebAPISessionSilent(ctx context.Context, clientID string) (*Session, error) {
+	creds, err := credsFile.Load()
+	if err != nil || creds.RefreshToken == "" {
+		return nil, fmt.Errorf("spotify: no stored web api token: %w", playlist.ErrNeedsAuth)
+	}
+	token, err := silentTokenRefresh(ctx, clientID, creds.RefreshToken)
+	if err != nil {
+		if isInvalidGrant(err) {
+			applog.UserError("spotify: stored refresh token is invalid; clearing credentials, please sign in again")
+			if len(creds.Data) == 0 {
+				if _, delErr := DeleteCreds(); delErr != nil {
+					applog.Warn("spotify: failed to clear stored credentials: %v", delErr)
+				}
+			} else {
+				creds.RefreshToken = ""
+				_ = credsFile.Save(creds)
+			}
+			return nil, fmt.Errorf("spotify: %w", playlist.ErrNeedsAuth)
+		}
+		return nil, fmt.Errorf("spotify: refresh web api token: %w", err)
+	}
+
+	stored := *creds
+	if token.RefreshToken != "" {
+		stored.RefreshToken = token.RefreshToken
+	}
+	if err := credsFile.Save(&stored); err != nil {
+		applog.UserError("spotify: failed to save credentials: %v", err)
+	}
+	return &Session{
+		webOnly:     true,
+		clientID:    clientID,
+		tokenSource: webAPITokenSource(clientID, token, stored),
+	}, nil
+}
+
+// NewWebAPISessionInteractive runs a single browser OAuth2 PKCE flow for Web API
+// access without creating a go-librespot playback session. Existing librespot
+// fields in spotify_credentials.json are preserved.
+func NewWebAPISessionInteractive(ctx context.Context, clientID string) (*Session, error) {
+	token, err := doWebAPIAuth(ctx, clientID)
+	if err != nil {
+		return nil, fmt.Errorf("spotify: %w", err)
+	}
+	var stored storedCreds
+	if existing, loadErr := credsFile.Load(); loadErr == nil && existing != nil {
+		stored = *existing
+	}
+	stored.RefreshToken = token.RefreshToken
+	if err := credsFile.Save(&stored); err != nil {
+		applog.UserError("spotify: failed to save credentials: %v", err)
+	}
+	return &Session{
+		webOnly:     true,
+		clientID:    clientID,
+		tokenSource: webAPITokenSource(clientID, token, stored),
+	}, nil
 }
 
 // newSessionFromStored creates a session from stored credentials.
@@ -118,6 +320,10 @@ func newSessionFromStored(ctx context.Context, clientID string, creds *storedCre
 		},
 	})
 	if err != nil {
+		var loginErr *ap.AccesspointLoginError
+		if errors.As(err, &loginErr) {
+			return nil, fmt.Errorf("spotify: stored auth rejected: %w (%v)", playlist.ErrNeedsAuth, err)
+		}
 		return nil, fmt.Errorf("spotify: stored auth: %w", err)
 	}
 
@@ -127,7 +333,7 @@ func newSessionFromStored(ctx context.Context, clientID string, creds *storedCre
 	var oauthToken *oauth2.Token
 	var refreshErr error
 	if creds.RefreshToken != "" {
-		token, err := silentTokenRefresh(clientID, creds.RefreshToken)
+		token, err := silentTokenRefresh(ctx, clientID, creds.RefreshToken)
 		if err == nil {
 			oauthToken = token
 		} else {
@@ -150,7 +356,7 @@ func newSessionFromStored(ctx context.Context, clientID string, creds *storedCre
 			// via spclient; new Web API calls will return ErrNeedsAuth.
 			applog.UserError("spotify: stored auth no longer valid; run 'cliamp spotify reset' or sign in again to fix")
 			s := &Session{sess: sess, devID: devID, clientID: clientID}
-			if err := saveCreds(&storedCreds{
+			if err := credsFile.Save(&storedCreds{
 				Username:     sess.Username(),
 				Data:         sess.StoredCredentials(),
 				DeviceID:     devID,
@@ -172,20 +378,22 @@ func newSessionFromStored(ctx context.Context, clientID string, creds *storedCre
 		oauthToken = token
 	}
 
-	// Create an auto-refreshing token source — handles expiry transparently.
-	conf := spotifyOAuthConfig(clientID)
-	ts := conf.TokenSource(context.Background(), oauthToken)
-
-	s := &Session{sess: sess, devID: devID, clientID: clientID, tokenSource: ts}
-
 	// Re-save credentials (including refresh token for next launch).
-	if err := saveCreds(&storedCreds{
+	stored := storedCreds{
 		Username:     sess.Username(),
 		Data:         sess.StoredCredentials(),
 		DeviceID:     devID,
 		RefreshToken: oauthToken.RefreshToken,
-	}); err != nil {
+	}
+	if err := credsFile.Save(&stored); err != nil {
 		applog.UserError("spotify: failed to save credentials: %v", err)
+	}
+
+	s := &Session{
+		sess:        sess,
+		devID:       devID,
+		clientID:    clientID,
+		tokenSource: webAPITokenSource(clientID, oauthToken, stored),
 	}
 
 	if err := s.initPlayer(); err != nil {
@@ -223,22 +431,69 @@ var oauthScopes = []string{
 	"user-follow-modify",
 }
 
+// playbackOAuthScopes are requested through Spotify's keymaster client. Since
+// August 2026, login5 rejects playback credentials minted by any other client.
+var playbackOAuthScopes = []string{"streaming"}
+
 // spotifyOAuthConfig returns the OAuth2 config for the given client ID.
-func spotifyOAuthConfig(clientID string) *oauth2.Config {
+func spotifyOAuthConfig(clientID string, scopes []string) *oauth2.Config {
 	return &oauth2.Config{
 		ClientID:    clientID,
-		RedirectURL: fmt.Sprintf("http://127.0.0.1:%d/login", CallbackPort),
-		Scopes:      oauthScopes,
+		RedirectURL: fmt.Sprintf("http://%s/login", callbackAddress()),
+		Scopes:      scopes,
 		Endpoint:    spotifyoauth2.Endpoint,
 	}
 }
 
 // silentTokenRefresh uses a stored refresh token to get a new access token
 // without opening a browser.
-func silentTokenRefresh(clientID, refreshToken string) (*oauth2.Token, error) {
-	conf := spotifyOAuthConfig(clientID)
-	src := conf.TokenSource(context.Background(), &oauth2.Token{RefreshToken: refreshToken})
+func silentTokenRefresh(ctx context.Context, clientID, refreshToken string) (*oauth2.Token, error) {
+	conf := spotifyOAuthConfig(clientID, oauthScopes)
+	src := conf.TokenSource(oauthContext(ctx), &oauth2.Token{RefreshToken: refreshToken})
 	return src.Token()
+}
+
+// persistingTokenSource saves refresh-token rotations without making a usable
+// access token fail when credential persistence itself fails.
+type persistingTokenSource struct {
+	source       oauth2.TokenSource
+	persist      func(string) error
+	mu           sync.Mutex
+	refreshToken string
+}
+
+func (s *persistingTokenSource) Token() (*oauth2.Token, error) {
+	token, err := s.source.Token()
+	if err != nil {
+		return nil, err
+	}
+	if token.RefreshToken == "" {
+		return token, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if token.RefreshToken == s.refreshToken {
+		return token, nil
+	}
+	s.refreshToken = token.RefreshToken
+	if err := s.persist(token.RefreshToken); err != nil {
+		applog.UserError("spotify: failed to persist rotated refresh token: %v", err)
+	}
+	return token, nil
+}
+
+func webAPITokenSource(clientID string, token *oauth2.Token, creds storedCreds) oauth2.TokenSource {
+	conf := spotifyOAuthConfig(clientID, oauthScopes)
+	source := conf.TokenSource(oauthContext(context.Background()), token)
+	return &persistingTokenSource{
+		source:       source,
+		refreshToken: creds.RefreshToken,
+		persist: func(refreshToken string) error {
+			creds.RefreshToken = refreshToken
+			return credsFile.Save(&creds)
+		},
+	}
 }
 
 // isInvalidGrant reports whether err is an OAuth2 invalid_grant response
@@ -262,76 +517,183 @@ const oauthCallbackHTML = `<!DOCTYPE html>
 <script>setTimeout(function(){window.close()},1500)</script>
 </div></body></html>`
 
-// performOAuth2PKCE runs an OAuth2 PKCE flow: opens a browser for user consent,
-// waits for the callback, and exchanges the code for a token.
-func performOAuth2PKCE(ctx context.Context, clientID string) (*oauth2.Token, error) {
-	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", CallbackPort))
+type oauthFlow struct {
+	name     string
+	clientID string
+	scopes   []string
+}
+
+type pendingOAuthFlow struct {
+	oauthFlow
+	config   *oauth2.Config
+	verifier string
+	state    string
+	authURL  string
+}
+
+type oauthCallback struct {
+	flow int
+	code string
+	err  error
+}
+
+func oauthCallbackHandler(pending []pendingOAuthFlow, callbackCh chan<- oauthCallback) http.Handler {
+	byState := make(map[string]int, len(pending))
+	for i, flow := range pending {
+		byState[flow.state] = i
+	}
+
+	seen := make(map[string]bool, len(pending))
+	var mu sync.Mutex
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		state := r.URL.Query().Get("state")
+		flow, ok := byState[state]
+		if !ok {
+			http.Error(w, "invalid OAuth state", http.StatusBadRequest)
+			return
+		}
+
+		code := r.URL.Query().Get("code")
+		oauthErr := r.URL.Query().Get("error")
+		if code == "" && oauthErr == "" {
+			http.Error(w, "OAuth callback contains no code", http.StatusBadRequest)
+			return
+		}
+
+		mu.Lock()
+		first := !seen[state]
+		seen[state] = true
+		mu.Unlock()
+		if first {
+			result := oauthCallback{flow: flow, code: code}
+			if oauthErr != "" {
+				result.err = fmt.Errorf("spotify returned %s", oauthErr)
+			}
+			callbackCh <- result
+		}
+
+		if oauthErr != "" {
+			http.Error(w, "Spotify authorization failed", http.StatusBadRequest)
+			return
+		}
+		if flow+1 < len(pending) {
+			http.Redirect(w, r, pending[flow+1].authURL, http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(oauthCallbackHTML))
+	})
+}
+
+// performOAuth2PKCE runs one OAuth2 PKCE flow and returns its token.
+func performOAuth2PKCE(ctx context.Context, clientID string, scopes []string) (*oauth2.Token, error) {
+	tokens, err := performOAuth2PKCEFlows(ctx, []oauthFlow{{name: "web api", clientID: clientID, scopes: scopes}})
+	if err != nil {
+		return nil, err
+	}
+	return tokens[0], nil
+}
+
+// performOAuth2PKCEFlows opens one browser journey for one or more OAuth
+// authorizations. Each callback redirects the same tab to the next flow, so a
+// custom Web API client can be followed by keymaster playback authorization
+// without relying on the browser to foreground a second tab.
+func performOAuth2PKCEFlows(ctx context.Context, flows []oauthFlow) ([]*oauth2.Token, error) {
+	if len(flows) == 0 {
+		return nil, fmt.Errorf("no OAuth flows configured")
+	}
+
+	lis, err := net.Listen("tcp", callbackAddress())
 	if err != nil {
 		return nil, fmt.Errorf("listen on port %d: %w", CallbackPort, err)
 	}
 	defer lis.Close() // always release the port
 
-	oauthConf := spotifyOAuthConfig(clientID)
+	pending := make([]pendingOAuthFlow, len(flows))
+	for i, flow := range flows {
+		conf := spotifyOAuthConfig(flow.clientID, flow.scopes)
+		verifier := oauth2.GenerateVerifier()
+		state := oauth2.GenerateVerifier()
+		pending[i] = pendingOAuthFlow{
+			oauthFlow: flow,
+			config:    conf,
+			verifier:  verifier,
+			state:     state,
+			authURL:   conf.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier)),
+		}
+	}
 
-	verifier := oauth2.GenerateVerifier()
-	authURL := oauthConf.AuthCodeURL("", oauth2.S256ChallengeOption(verifier))
-
-	notifyAuthURL(authURL)
-
-	codeCh := make(chan string, 1)
+	callbackCh := make(chan oauthCallback, len(flows))
+	// Close each connection after its response. The browser then cannot
+	// send the callback of a later sign-in to this server after it stops.
+	srv := &http.Server{Handler: oauthCallbackHandler(pending, callbackCh)}
+	srv.SetKeepAlivesEnabled(false)
 	go func() {
-		if err := http.Serve(lis, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			code := r.URL.Query().Get("code")
-			if code != "" {
-				codeCh <- code
-			}
-			w.Header().Set("Content-Type", "text/html")
-			_, _ = w.Write([]byte(oauthCallbackHTML))
-		})); err != nil && !errors.Is(err, net.ErrClosed) {
+		if err := srv.Serve(lis); err != nil && !errors.Is(err, net.ErrClosed) {
 			applog.UserError("spotify: auth callback server error: %v", err)
 		}
 	}()
 
-	_ = browser.Open(authURL) // best-effort — user can open the URL manually if this fails
+	authURLObserver.Notify("spotify", pending[0].authURL)
+	_ = browser.Open(pending[0].authURL) // best-effort — user can open the URL manually if this fails
 
-	var code string
-	select {
-	case code = <-codeCh:
-	case <-ctx.Done():
-		return nil, fmt.Errorf("authentication cancelled: %w", ctx.Err())
+	tokens := make([]*oauth2.Token, len(pending))
+	for remaining := len(pending); remaining > 0; remaining-- {
+		select {
+		case result := <-callbackCh:
+			flow := pending[result.flow]
+			if result.err != nil {
+				return nil, fmt.Errorf("%s authorization: %w", flow.name, result.err)
+			}
+			token, err := flow.config.Exchange(oauthContext(ctx), result.code, oauth2.VerifierOption(flow.verifier))
+			if err != nil {
+				return nil, fmt.Errorf("%s token exchange: %w", flow.name, err)
+			}
+			tokens[result.flow] = token
+		case <-ctx.Done():
+			return nil, fmt.Errorf("authentication cancelled: %w", ctx.Err())
+		}
 	}
-
-	token, err := oauthConf.Exchange(ctx, code, oauth2.VerifierOption(verifier))
-	if err != nil {
-		return nil, fmt.Errorf("token exchange: %w", err)
-	}
-
-	return token, nil
+	return tokens, nil
 }
 
 // doWebAPIAuth performs an OAuth2 PKCE flow to get a fresh Web API access token.
 // Opens a browser for user consent, returns the full token (including refresh token).
 func doWebAPIAuth(ctx context.Context, clientID string) (*oauth2.Token, error) {
-	token, err := performOAuth2PKCE(ctx, clientID)
+	token, err := performOAuth2PKCE(ctx, clientID, oauthScopes)
 	if err != nil {
 		return nil, err
 	}
-	fmt.Println("Spotify: Web API token refreshed.")
+	applog.Info("spotify: web api token refreshed")
 	return token, nil
+}
+
+// interactiveOAuthFlows returns the authorization sequence for a new session.
+// The built-in client already is keymaster, so it needs only one flow.
+func interactiveOAuthFlows(clientID string) []oauthFlow {
+	if clientID == DefaultClientID {
+		return []oauthFlow{{name: "web api and playback", clientID: clientID, scopes: oauthScopes}}
+	}
+	return []oauthFlow{
+		{name: "web api", clientID: clientID, scopes: oauthScopes},
+		{name: "playback", clientID: DefaultClientID, scopes: playbackOAuthScopes},
+	}
 }
 
 func newInteractiveSession(ctx context.Context, clientID string) (*Session, error) {
 	devID := generateDeviceID()
 
-	token, err := performOAuth2PKCE(ctx, clientID)
+	tokens, err := performOAuth2PKCEFlows(ctx, interactiveOAuthFlows(clientID))
 	if err != nil {
 		return nil, fmt.Errorf("spotify: %w", err)
 	}
+	webToken := tokens[0]
+	playbackToken := tokens[len(tokens)-1]
 
-	username, _ := token.Extra("username").(string)
-	accessToken := token.AccessToken
+	username, _ := playbackToken.Extra("username").(string)
+	accessToken := playbackToken.AccessToken
 
-	// Create go-librespot session using the OAuth2 token.
+	// Create go-librespot session using the keymaster-issued playback token.
 	sess, err := session.NewSessionFromOptions(ctx, &session.Options{
 		Log:        &librespot.NullLogger{},
 		DeviceType: devicespb.DeviceType_COMPUTER,
@@ -346,20 +708,22 @@ func newInteractiveSession(ctx context.Context, clientID string) (*Session, erro
 	}
 
 	// Persist stored credentials + refresh token for future sessions.
-	if err := saveCreds(&storedCreds{
+	stored := storedCreds{
 		Username:     sess.Username(),
 		Data:         sess.StoredCredentials(),
 		DeviceID:     devID,
-		RefreshToken: token.RefreshToken,
-	}); err != nil {
+		RefreshToken: webToken.RefreshToken,
+	}
+	if err := credsFile.Save(&stored); err != nil {
 		applog.UserError("spotify: failed to save credentials: %v", err)
 	}
 
-	// Create an auto-refreshing token source for Web API calls.
-	conf := spotifyOAuthConfig(clientID)
-	ts := conf.TokenSource(context.Background(), token)
-
-	s := &Session{sess: sess, devID: devID, clientID: clientID, tokenSource: ts}
+	s := &Session{
+		sess:        sess,
+		devID:       devID,
+		clientID:    clientID,
+		tokenSource: webAPITokenSource(clientID, webToken, stored),
+	}
 	if err := s.initPlayer(); err != nil {
 		sess.Close()
 		return nil, err
@@ -391,72 +755,47 @@ func (s *Session) initPlayer() error {
 	return nil
 }
 
-// NewStream creates a decoded audio stream for the given Spotify track ID.
+// NewStream creates a decoded audio stream for the given Spotify track ID,
+// starting at positionMs. The caller must retain and invoke the returned
+// cancel function for the lifetime of a successful stream. ctx bounds setup
+// independently of that lifetime.
 //
 // Holds s.mu.RLock() across the librespot network call. Multiple concurrent
-// NewStream / webApi callers can run in parallel (RLock is shared), so rapid
-// track skipping does not serialize. reconnect() and Close() take the full
-// Lock and will wait for in-flight callers to finish before tearing down the
-// player — without this, the swap could call oldPlayer.Close() while we are
-// still reading from it.
-func (s *Session) NewStream(ctx context.Context, spotID librespot.SpotifyId, bitrate int) (*librespotPlayer.Stream, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.player == nil {
-		return nil, fmt.Errorf("spotify: session closed")
-	}
-	return s.player.NewStream(ctx, http.DefaultClient, spotID, bitrate, 0)
-}
+// NewStream callers can run in parallel (RLock is shared), so rapid track
+// skipping does not serialize. reconnect() and Close() take the full Lock and
+// will wait for in-flight callers to finish before tearing down the player —
+// without this, the swap could call oldPlayer.Close() while we are still
+// reading from it. webAPIOnce holds the RLock only to read the token source,
+// not during its HTTP call.
+func (s *Session) NewStream(ctx context.Context, spotID librespot.SpotifyId, bitrate int, positionMs int64) (*librespotPlayer.Stream, context.CancelFunc, error) {
+	streamCtx, cancel := context.WithCancel(context.Background())
+	client := newSpotifyStreamHTTPClient(streamCtx, chunkTransport, chunkStallTimeout)
 
-// webApiWithBody calls the Spotify Web API using the OAuth2 access token.
-//
-// The spclient/login5 token from librespot is NOT accepted by the Web API
-// for endpoints like /v1/search and /v1/me/playlists — Spotify returns
-// misleading errors ("Invalid limit", 429) instead of a clear auth failure.
-// So if there is no OAuth2 token source, fail loudly with ErrNeedsAuth
-// rather than attempting the call with the wrong token.
-func (s *Session) webApiWithBody(ctx context.Context, method, path string, query url.Values, body io.Reader, contentType string) (*http.Response, error) {
-	s.mu.RLock()
-	ts := s.tokenSource
-	s.mu.RUnlock()
-
-	if ts == nil {
-		return nil, fmt.Errorf("spotify: web api token unavailable, run 'cliamp spotify reset' and sign in again: %w", playlist.ErrNeedsAuth)
-	}
-	tok, err := ts.Token()
-	if err != nil {
-		return nil, fmt.Errorf("refresh access token: %w", err)
-	}
-	token := tok.AccessToken
-
-	u, _ := url.Parse("https://api.spotify.com")
-	u = u.JoinPath(path)
-	if query != nil {
-		u.RawQuery = query.Encode()
-	}
-
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-
-	return http.DefaultClient.Do(req)
+	return awaitSpotifyStream(ctx, cancel, func() (*librespotPlayer.Stream, error) {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if s.player == nil {
+			return nil, fmt.Errorf("spotify: session closed")
+		}
+		return s.player.NewStream(ctx, client, spotID, bitrate, positionMs)
+	})
 }
 
 // Close releases all session and player resources.
 func (s *Session) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	if s.player != nil {
 		s.player.Close()
+		s.player = nil
 	}
 	if s.sess != nil {
 		s.sess.Close()
+		s.sess = nil
 	}
 }
 
@@ -468,8 +807,14 @@ func (s *Session) Reconnect(ctx context.Context) error {
 
 // ReconnectInteractive forces a fresh browser-based OAuth2 flow.
 // Stored credentials are preserved until the new session succeeds —
-// newInteractiveSession overwrites them via saveCreds on success.
+// newInteractiveSession overwrites them via credsFile.Save on success.
 func (s *Session) ReconnectInteractive(ctx context.Context) error {
+	s.mu.RLock()
+	webOnly := s.webOnly
+	s.mu.RUnlock()
+	if webOnly {
+		return s.reconnect(ctx, NewWebAPISessionInteractive)
+	}
 	return s.reconnect(ctx, newInteractiveSession)
 }
 
@@ -478,13 +823,17 @@ func (s *Session) ReconnectInteractive(ctx context.Context) error {
 // window where s.sess/s.player are nil (which would crash concurrent callers).
 //
 // The swap-and-teardown phase is done under s.mu (full Lock), which waits for
-// any in-flight NewStream / webApi RLockers to drain. This guarantees that
+// any in-flight NewStream RLockers to drain. This guarantees that
 // oldPlayer.Close() is never called while a NewStream is still using the
 // old player pointer.
 func (s *Session) reconnect(ctx context.Context, build func(context.Context, string) (*Session, error)) error {
 	s.mu.RLock()
+	closed := s.closed
 	clientID := s.clientID
 	s.mu.RUnlock()
+	if closed {
+		return errors.New("spotify: session closed")
+	}
 
 	newSess, err := build(ctx, clientID)
 	if err != nil {
@@ -492,9 +841,14 @@ func (s *Session) reconnect(ctx context.Context, build func(context.Context, str
 	}
 
 	// Swap and tear down the old session under a single write lock so
-	// in-flight NewStream / webApi calls finish before oldPlayer.Close()
-	// runs. The expensive build() above happened lock-free.
+	// in-flight NewStream calls finish before oldPlayer.Close() runs. The
+	// expensive build() above happened lock-free.
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		newSess.Close()
+		return errors.New("spotify: session closed")
+	}
 	oldPlayer := s.player
 	oldSess := s.sess
 	s.sess = newSess.sess
@@ -525,35 +879,4 @@ func generateDeviceID() string {
 	b := make([]byte, 20)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
-}
-
-func loadCreds() (*storedCreds, error) {
-	path, err := CredsPath()
-	if err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var creds storedCreds
-	if err := json.Unmarshal(data, &creds); err != nil {
-		return nil, err
-	}
-	return &creds, nil
-}
-
-func saveCreds(creds *storedCreds) error {
-	path, err := CredsPath()
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	data, err := json.Marshal(creds)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0o600)
 }

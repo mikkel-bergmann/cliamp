@@ -1,499 +1,327 @@
 // Package cmd implements interactive subcommands invoked from the CLI.
-// setup.go contains the provider onboarding wizard reachable via
-// `cliamp setup`. It walks the user through configuring each remote
-// provider (Navidrome, Plex, Jellyfin, Spotify, Qobuz, NetEase, YouTube Music),
-// validates the connection where possible, and writes the resulting
-// TOML section to ~/.config/cliamp/config.toml.
+// setup.go contains the onboarding and provider configuration wizard reachable
+// via `cliamp setup [target]`. It guides users through appearance, startup and
+// folder preferences, runtime tool checks (ffmpeg and yt-dlp), and all remote
+// providers, validating connections where supported and writing updates to
+// ~/.config/cliamp/config.toml.
 //
-// The UI is a small standalone Bubbletea+Lipgloss program — separate from
-// the main player Model — because setup runs to completion and exits.
+// The UI is a standalone Bubbletea+Lipgloss program — separate from the main
+// player Model — because setup runs to completion and exits.
 package cmd
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io/fs"
+	"maps"
 	"net/url"
 	"os"
-	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 
-	"github.com/bjarneo/cliamp/external/emby"
-	"github.com/bjarneo/cliamp/external/jellyfin"
-	"github.com/bjarneo/cliamp/external/navidrome"
-	"github.com/bjarneo/cliamp/external/netease"
-	"github.com/bjarneo/cliamp/external/plex"
-	"github.com/bjarneo/cliamp/internal/appdir"
+	"github.com/bjarneo/cliamp/config"
+	"github.com/bjarneo/cliamp/internal/ytdlbin"
+	"github.com/bjarneo/cliamp/theme"
 )
 
-// Setup launches the interactive wizard. Returns nil on clean exit.
+// Setup launches the interactive onboarding wizard. Returns nil on clean exit.
 func Setup() error {
-	prog := tea.NewProgram(newSetupModel())
-	_, err := prog.Run()
-	return err
+	return SetupTarget("", "")
 }
 
-// ----- Provider specs -----------------------------------------------------
-
-type fieldSpec struct {
-	key      string
-	label    string
-	help     string // shown faintly under the field
-	required bool
-	secret   bool
-	defaultV string
-	// onlyIf, when non-nil, hides the field unless the predicate returns true
-	// against the current values map. Used by Jellyfin for token-vs-password.
-	onlyIf func(map[string]string) bool
-}
-
-type providerSpec struct {
-	key     string
-	name    string
-	section string
-	intro   []string // pre-form blurb (with help URLs)
-	picker  *pickerSpec
-	fields  []fieldSpec
-	// validate runs a probe against the live server. Nil skips validation.
-	validate func(map[string]string) error
-	// body returns the TOML block body (no header).
-	body func(map[string]string) string
-	// extraValidate runs after the form before validate, e.g. to enforce
-	// "token OR (user+password)" for Jellyfin.
-	extraValidate func(map[string]string) error
-}
-
-// pickerSpec is an optional radio choice shown before the fields. The
-// selected option's key is stored in values[key]. fieldSpec.onlyIf can
-// reference this to show different fields per choice.
-type pickerSpec struct {
-	key     string
-	label   string
-	options []pickerOption
-}
-
-type pickerOption struct {
-	value string
-	label string
-}
-
-// Picker keys are stored in the values map alongside real field keys; the
-// leading underscore distinguishes them from TOML field names.
-const (
-	keyJellyfinAuth   = "_auth"
-	keyEmbyAuth       = "_emby_auth"
-	keyNetEaseBrowser = "_netease_browser"
-	keyYTMusicMode    = "_mode"
-	keySpotifyMode    = "_spotify_mode"
-	keyQobuzQuality   = "_qobuz_quality"
-)
-
-func providers() []providerSpec {
-	return []providerSpec{
-		{
-			key:     "navidrome",
-			name:    "Navidrome / Subsonic",
-			section: "navidrome",
-			intro: []string{
-				"Self-hosted music server using the Subsonic API.",
-				"Docs: cliamp.stream → docs/navidrome.md",
-			},
-			fields: []fieldSpec{
-				{key: "url", label: "Server URL", help: "e.g. https://music.example.com", required: true},
-				{key: "user", label: "Username", required: true},
-				{key: "password", label: "Password", required: true, secret: true},
-			},
-			validate: func(v map[string]string) error {
-				return navidrome.New(v["url"], v["user"], v["password"]).Ping()
-			},
-			body: func(v map[string]string) string {
-				return strings.Join([]string{
-					fmt.Sprintf("url      = %q", v["url"]),
-					fmt.Sprintf("user     = %q", v["user"]),
-					fmt.Sprintf("password = %q", v["password"]),
-				}, "\n")
-			},
-		},
-		{
-			key:     "plex",
-			name:    "Plex Media Server",
-			section: "plex",
-			intro: []string{
-				"Stream from your Plex server using an X-Plex-Token.",
-				"Find a token: https://support.plex.tv/articles/204059436",
-			},
-			fields: []fieldSpec{
-				{key: "url", label: "Server URL", help: "e.g. http://192.168.1.10:32400", required: true},
-				{key: "token", label: "X-Plex-Token", required: true, secret: true},
-			},
-			validate: func(v map[string]string) error {
-				return plex.NewClient(v["url"], v["token"]).Ping()
-			},
-			body: func(v map[string]string) string {
-				return strings.Join([]string{
-					fmt.Sprintf("url   = %q", v["url"]),
-					fmt.Sprintf("token = %q", v["token"]),
-				}, "\n")
-			},
-		},
-		{
-			key:     "jellyfin",
-			name:    "Jellyfin",
-			section: "jellyfin",
-			intro: []string{
-				"Authenticate with an API token (Dashboard → API Keys)",
-				"or with your username and password.",
-			},
-			picker: &pickerSpec{
-				key:   keyJellyfinAuth,
-				label: "Authentication",
-				options: []pickerOption{
-					{value: "token", label: "API token"},
-					{value: "password", label: "Username + password"},
-				},
-			},
-			fields: []fieldSpec{
-				{key: "url", label: "Server URL", help: "e.g. https://jellyfin.example.com", required: true},
-				{key: "token", label: "API token", required: true, secret: true,
-					onlyIf: func(v map[string]string) bool { return v[keyJellyfinAuth] == "token" }},
-				{key: "user", label: "Username", required: true,
-					onlyIf: func(v map[string]string) bool { return v[keyJellyfinAuth] == "password" }},
-				{key: "password", label: "Password", required: true, secret: true,
-					onlyIf: func(v map[string]string) bool { return v[keyJellyfinAuth] == "password" }},
-			},
-			validate: func(v map[string]string) error {
-				return jellyfin.NewClient(v["url"], v["token"], "", v["user"], v["password"]).Ping()
-			},
-			body: func(v map[string]string) string {
-				lines := []string{fmt.Sprintf("url      = %q", v["url"])}
-				if v[keyJellyfinAuth] == "token" {
-					lines = append(lines, fmt.Sprintf("token    = %q", v["token"]))
-				} else {
-					lines = append(lines,
-						fmt.Sprintf("user     = %q", v["user"]),
-						fmt.Sprintf("password = %q", v["password"]),
-					)
-				}
-				return strings.Join(lines, "\n")
-			},
-		},
-		{
-			key:     "emby",
-			name:    "Emby",
-			section: "emby",
-			intro: []string{
-				"Authenticate with an API key (Dashboard → API Keys)",
-				"or with your username and password.",
-			},
-			picker: &pickerSpec{
-				key:   keyEmbyAuth,
-				label: "Authentication",
-				options: []pickerOption{
-					{value: "token", label: "API key"},
-					{value: "password", label: "Username + password"},
-				},
-			},
-			fields: []fieldSpec{
-				{key: "url", label: "Server URL", help: "e.g. https://emby.example.com", required: true},
-				{key: "token", label: "API key", required: true, secret: true,
-					onlyIf: func(v map[string]string) bool { return v[keyEmbyAuth] == "token" }},
-				{key: "user", label: "Username (optional)", help: "multi-user servers: picks your account from /Users",
-					onlyIf: func(v map[string]string) bool { return v[keyEmbyAuth] == "token" }},
-				{key: "user", label: "Username", required: true,
-					onlyIf: func(v map[string]string) bool { return v[keyEmbyAuth] == "password" }},
-				{key: "password", label: "Password", required: true, secret: true,
-					onlyIf: func(v map[string]string) bool { return v[keyEmbyAuth] == "password" }},
-			},
-			validate: func(v map[string]string) error {
-				if err := emby.NewClient(v["url"], v["token"], "", v["user"], v["password"]).Ping(); err != nil {
-					return fmt.Errorf("emby: validation: %w", err)
-				}
-				return nil
-			},
-			body: func(v map[string]string) string {
-				lines := []string{fmt.Sprintf("url      = %q", v["url"])}
-				if v[keyEmbyAuth] == "token" {
-					lines = append(lines, fmt.Sprintf("token    = %q", v["token"]))
-					if v["user"] != "" {
-						lines = append(lines, fmt.Sprintf("user     = %q", v["user"]))
-					}
-				} else {
-					lines = append(lines,
-						fmt.Sprintf("user     = %q", v["user"]),
-						fmt.Sprintf("password = %q", v["password"]),
-					)
-				}
-				return strings.Join(lines, "\n")
-			},
-		},
-		{
-			key:     "spotify",
-			name:    "Spotify (Premium)",
-			section: "spotify",
-			intro: []string{
-				"Requires a Spotify Premium account.",
-				"",
-				"Recommended: register your own Spotify Developer app at",
-				"developer.spotify.com/dashboard (redirect URI",
-				"http://127.0.0.1:19872/login). Your own client_id gives you a",
-				"private rate-limit quota and works for playback, library, and",
-				"playlists. Apps registered after Nov 27, 2024 can't use",
-				"/v1/search though — that's a Spotify dev-mode restriction.",
-				"",
-				"Alternative: cliamp ships a built-in client_id (the librespot",
-				"keymaster) that bypasses the search restriction. It's shared",
-				"with every librespot- and spotify-player-based client, so you",
-				"may see occasional 429 errors when the pool is busy.",
-			},
-			picker: &pickerSpec{
-				key:   keySpotifyMode,
-				label: "Client ID",
-				options: []pickerOption{
-					{value: "custom", label: "Use my own Spotify Developer app client_id"},
-					{value: "default", label: "Use built-in shared client_id"},
-				},
-			},
-			fields: []fieldSpec{
-				{key: "client_id", label: "Client ID", required: true,
-					help:   "from developer.spotify.com/dashboard; redirect URI http://127.0.0.1:19872/login",
-					onlyIf: func(v map[string]string) bool { return v[keySpotifyMode] == "custom" }},
-				{key: "bitrate", label: "Bitrate", help: "96, 160, or 320 kbps", defaultV: "320"},
-			},
-			extraValidate: func(v map[string]string) error {
-				if v["bitrate"] == "" {
-					return nil
-				}
-				if _, err := strconv.Atoi(v["bitrate"]); err != nil {
-					return fmt.Errorf("bitrate must be a number")
-				}
-				return nil
-			},
-			body: func(v map[string]string) string {
-				br := v["bitrate"]
-				if br == "" {
-					br = "320"
-				}
-				lines := []string{}
-				if v[keySpotifyMode] == "custom" && v["client_id"] != "" {
-					lines = append(lines, fmt.Sprintf("client_id = %q", v["client_id"]))
-				}
-				lines = append(lines, fmt.Sprintf("bitrate   = %s", br))
-				return strings.Join(lines, "\n")
-			},
-		},
-		{
-			key:     "qobuz",
-			name:    "Qobuz",
-			section: "qobuz",
-			intro: []string{
-				"Lossless streaming. Requires an active Qobuz subscription.",
-				"",
-				"No API credentials needed - cliamp obtains them automatically.",
-				"After setup, launch cliamp, select Qobuz, and press Enter to",
-				"sign in via OAuth in your browser. Hi-Res tiers require a plan",
-				"that includes them.",
-			},
-			picker: &pickerSpec{
-				key:   keyQobuzQuality,
-				label: "Stream quality",
-				options: []pickerOption{
-					{value: "6", label: "FLAC 16-bit/44.1kHz (CD) - recommended"},
-					{value: "7", label: "FLAC 24-bit up to 96kHz (Hi-Res)"},
-					{value: "27", label: "FLAC 24-bit up to 192kHz (Hi-Res)"},
-					{value: "5", label: "MP3 320kbps"},
-				},
-			},
-			body: func(v map[string]string) string {
-				q := v[keyQobuzQuality]
-				if q == "" {
-					q = "6"
-				}
-				return strings.Join([]string{
-					"enabled = true",
-					fmt.Sprintf("quality = %s", q),
-				}, "\n")
-			},
-		},
-		{
-			key:     "netease",
-			name:    "NetEase Cloud Music",
-			section: "netease",
-			intro: []string{
-				"Reuses your browser session through yt-dlp cookies.",
-				"Sign in at music.163.com first, then pick that browser here.",
-			},
-			picker: &pickerSpec{
-				key:   keyNetEaseBrowser,
-				label: "Browser session",
-				options: []pickerOption{
-					{value: "chrome", label: "Chrome"},
-					{value: "safari", label: "Safari"},
-					{value: "firefox", label: "Firefox"},
-					{value: "brave", label: "Brave"},
-					{value: "edge", label: "Edge"},
-					{value: "chromium", label: "Chromium"},
-					{value: "vivaldi", label: "Vivaldi"},
-					{value: "custom", label: "Custom browser/profile"},
-				},
-			},
-			fields: []fieldSpec{
-				{key: "cookies_from", label: "Custom browser/profile", help: "e.g. chrome:Profile 1, firefox:default-release", required: true,
-					onlyIf: func(v map[string]string) bool { return v[keyNetEaseBrowser] == "custom" }},
-			},
-			validate: func(v map[string]string) error {
-				browser := netEaseCookiesFrom(v)
-				if browser == "" {
-					return fmt.Errorf("browser is required")
-				}
-				v["cookies_from"] = browser
-				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-				defer cancel()
-				acc, err := netease.CheckLogin(ctx, browser)
-				if err != nil {
-					return fmt.Errorf("netease: validation: %w", err)
-				}
-				v["user_id"] = acc.UserID
-				return nil
-			},
-			body: func(v map[string]string) string {
-				browser := netEaseCookiesFrom(v)
-				lines := []string{
-					"enabled      = true",
-					fmt.Sprintf("cookies_from = %q", browser),
-				}
-				if v["user_id"] != "" {
-					lines = append(lines, fmt.Sprintf("user_id      = %q", v["user_id"]))
-				}
-				return strings.Join(lines, "\n")
-			},
-		},
-		{
-			key:     "ytmusic",
-			name:    "YouTube Music",
-			section: "ytmusic",
-			intro: []string{
-				"Works out of the box with built-in fallback credentials.",
-				"Provide your own OAuth client to skip the shared pool, and/or",
-				"a browser name for cookie-based age-gated playback.",
-			},
-			picker: &pickerSpec{
-				key:   keyYTMusicMode,
-				label: "Mode",
-				options: []pickerOption{
-					{value: "default", label: "Use built-in credentials (recommended)"},
-					{value: "custom", label: "Provide my own OAuth credentials / cookies"},
-					{value: "off", label: "Disable YouTube Music"},
-				},
-			},
-			fields: []fieldSpec{
-				{key: "client_id", label: "OAuth Client ID",
-					onlyIf: func(v map[string]string) bool { return v[keyYTMusicMode] == "custom" }},
-				{key: "client_secret", label: "OAuth Client Secret", secret: true,
-					onlyIf: func(v map[string]string) bool { return v[keyYTMusicMode] == "custom" }},
-				{key: "cookies_from", label: "Cookies from browser", help: "e.g. chrome, firefox; blank to skip",
-					onlyIf: func(v map[string]string) bool { return v[keyYTMusicMode] == "custom" }},
-			},
-			body: func(v map[string]string) string {
-				switch v[keyYTMusicMode] {
-				case "off":
-					return "enabled = false"
-				case "custom":
-					lines := []string{"enabled = true"}
-					if v["client_id"] != "" {
-						lines = append(lines, fmt.Sprintf("client_id     = %q", v["client_id"]))
-					}
-					if v["client_secret"] != "" {
-						lines = append(lines, fmt.Sprintf("client_secret = %q", v["client_secret"]))
-					}
-					if v["cookies_from"] != "" {
-						lines = append(lines, fmt.Sprintf("cookies_from  = %q", v["cookies_from"]))
-					}
-					return strings.Join(lines, "\n")
-				default:
-					return "enabled = true"
-				}
-			},
-		},
+// SetupTarget launches the interactive onboarding wizard, optionally jumping
+// directly to a provider or essentials screen (such as "navidrome", "spotify",
+// "appearance", "startup", or "tools") and applying themeName if non-empty.
+func SetupTarget(target, themeName string) error {
+	m := newSetupModelWithTheme(themeName)
+	ytdlbin.Configure(m.cfg.YtdlpPath)
+	if strings.TrimSpace(target) != "" {
+		if err := m.openTarget(target); err != nil {
+			return err
+		}
 	}
-}
-
-func netEaseCookiesFrom(v map[string]string) string {
-	picked := strings.TrimSpace(v[keyNetEaseBrowser])
-	if picked == "" || picked == "custom" {
-		return strings.TrimSpace(v["cookies_from"])
+	final, err := tea.NewProgram(m).Run()
+	if err != nil {
+		return err
 	}
-	return picked
+	// The sign-in prompts on the terminal, so it runs after the wizard exits
+	// and gives the terminal back.
+	sm, ok := final.(*setupModel)
+	if !ok || !sm.signInRequested || sm.signInAction == nil {
+		return nil
+	}
+	fmt.Fprintln(os.Stderr, "Connecting to Telegram...")
+	if err := sm.signInAction(context.Background()); err != nil {
+		fmt.Fprintf(os.Stderr, "Sign-in failed: %v\nRun cliamp and it will ask again.\n", err)
+		return nil
+	}
+	fmt.Fprintln(os.Stderr, "Signed in. Start cliamp when you are ready.")
+	return nil
 }
 
-// ----- Bubbletea model ----------------------------------------------------
+// ----- Stages and menu entries -------------------------------------------
 
 type stage int
 
 const (
 	stageMenu stage = iota
+	stageAppearance
+	stageStartup
+	stageTools
 	stagePicker
 	stageForm
+	stageChats
+	stageConfirm
+	stageDisableConfirm
 	stageValidating
+	stagePlexServer
+	stageSoloistPrompt
 	stageResult
 )
+
+type menuEntryKind int
+
+const (
+	menuGeneral menuEntryKind = iota
+	menuProvider
+)
+
+type menuEntry struct {
+	kind     menuEntryKind
+	category setupCategory
+	id       string
+	title    string
+	keywords string
+	provIdx  int // index into provs, or -1 for general entries
+}
+
+// ----- Bubbletea model ---------------------------------------------------
 
 type setupModel struct {
 	provs []providerSpec
 	w, h  int
 
-	stage      stage
-	menuCursor int
+	// live config + tool snapshot for badges and detail views
+	cfg      config.Config
+	rawCache map[string]map[string]string
+	tools    toolStatus
+	cfgPath  string
+
+	// theme + styles (rebuilt live during appearance preview)
+	activeTheme theme.Theme
+	savedTheme  theme.Theme
+	styles      setupStyles
+
+	stage stage
+
+	// menu state
+	menuEntries   []menuEntry
+	menuFiltered  []int
+	menuCursor    int
+	menuScroll    int
+	menuFiltering bool
+	menuFilter    string
+	menuNotice    string
+
+	// general onboarding screens
+	appearance appearanceState
+	startup    startupState
+	toolsView  toolsState
 
 	// active provider (index into provs); -1 means none
 	pidx int
 
 	// picker state (within a provider)
 	pickerCursor int
+	pickerScroll int
+	pickerOpts   []pickerOption // the picker options shown for this provider
 
 	// form state
-	values  map[string]string
-	visible []int // indices into provs[pidx].fields that are currently visible
-	fcursor int
+	values        map[string]string
+	prefilled     map[string]string // values a second run started from
+	visible       []int             // indices into provs[pidx].fields that are currently visible
+	fcursor       int
+	formScroll    int
+	editor        fieldEditor
+	revealSecrets bool
+	formErr       error
+	formErrKey    string
+
+	// chat picker
+	chatItems   []chatOption
+	chatChecked map[int]bool
+	chatCursor  int
+	chatErr     error
+	chatWarn    error
+	chatLoading bool
+	chatLoadGen uint64            // identifies the active chat load request
+	chatTouched bool              // the user toggled something in the checklist
+	chatNote    string            // one-line feedback about the selection
+	chatNames   map[string]string // peer key -> title, for the form summary
 
 	// validating
-	spinFrame int
+	spinFrame   int
+	validateGen uint64
 
 	// result state
-	resultErr     error
-	resultWarning bool   // validation failed but config still valid
-	resultText    string // overall message (e.g. "Saved [navidrome] section.")
-	saveFailed    error  // io error writing config (rare; shown as error result)
-	awaitingSave  bool   // true after a failed validate: waiting for y/n
+	resultErr        error
+	resultWarning    bool   // validation failed but config still valid
+	resultText       string // overall message (e.g. "Saved [navidrome] section.")
+	warnText         string // replaces the default warning title when set
+	resultNote       string // extra lines under the result title
+	resultDisabled   bool   // true when the provider was turned off
+	resultDefaultSet bool   // true after pressing 'd' on the result screen
+	saveFailed       error  // io error writing config (rare; shown as error result)
+	awaitingSave     bool   // true after a failed validate: waiting for y/n/e/r
 
-	// cached so we don't hit os.UserHomeDir per-frame
-	cfgPath string
+	// Plex browser sign-in, server list and sign-out
+	plex plexState
+
+	// Spotify Soloist download and Connect pairing
+	soloist soloistState
+
+	// sign-in offered after a successful save (Telegram)
+	signInLabel     string
+	signInAction    func(context.Context) error
+	signInRequested bool
 }
 
 func newSetupModel() *setupModel {
-	cfgPath, _ := configFilePath()
-	return &setupModel{
-		provs:   providers(),
-		stage:   stageMenu,
-		pidx:    -1,
-		values:  map[string]string{},
-		cfgPath: cfgPath,
+	return newSetupModelWithTheme("")
+}
+
+func newSetupModelWithTheme(themeName string) *setupModel {
+	cfgPath, _ := config.Path()
+	provs := providers()
+	m := &setupModel{
+		provs:    provs,
+		stage:    stageMenu,
+		pidx:     -1,
+		values:   map[string]string{},
+		rawCache: map[string]map[string]string{},
+		cfgPath:  cfgPath,
 	}
+	m.menuEntries = buildMenuEntries(provs)
+	m.reloadSnapshot()
+
+	t := setupResolveTheme(themeName, m.cfg.Theme)
+	m.savedTheme = t
+	m.applyTheme(t)
+	return m
+}
+
+func buildMenuEntries(provs []providerSpec) []menuEntry {
+	entries := make([]menuEntry, 0, len(provs)+3)
+	entries = append(entries,
+		menuEntry{kind: menuGeneral, category: catEssentials, id: "appearance", title: "Appearance & Theme", keywords: "theme colors visualizer look", provIdx: -1},
+		menuEntry{kind: menuGeneral, category: catEssentials, id: "startup", title: "Startup & Folders", keywords: "default provider music directory downloads podcast region", provIdx: -1},
+		menuEntry{kind: menuGeneral, category: catEssentials, id: "tools", title: "System & Tools", keywords: "ffmpeg yt-dlp ytdlp_path codecs binary", provIdx: -1},
+	)
+	for i, p := range provs {
+		kw := strings.ToLower(p.key + " " + p.section + " " + p.name + " " + p.category.label() + " " + strings.Join(p.aliases, " ") + " " + p.summaryLine)
+		entries = append(entries, menuEntry{
+			kind:     menuProvider,
+			category: p.category,
+			id:       p.key,
+			title:    p.name,
+			keywords: kw,
+			provIdx:  i,
+		})
+	}
+	return entries
+}
+
+func setupResolveTheme(override, configured string) theme.Theme {
+	name := override
+	if name == "" {
+		name = configured
+	}
+	if t, ok := theme.Find(name); ok {
+		return t
+	}
+	return theme.Default()
+}
+
+func (m *setupModel) applyTheme(t theme.Theme) {
+	m.activeTheme = t
+	m.styles = setupStylesFromTheme(t)
+}
+
+func (m *setupModel) reloadSnapshot() {
+	if cfg, err := config.Load(); err == nil {
+		m.cfg = cfg
+	}
+	m.rawCache = make(map[string]map[string]string, len(m.provs))
+	for _, p := range m.provs {
+		m.rawCache[p.section] = rawSection(p.section)
+	}
+	m.tools = detectTools(m.cfg)
+}
+
+func (m *setupModel) configuredProviderCount() int {
+	n := 0
+	for _, p := range m.provs {
+		if p.configured != nil && p.configured(m.cfg) {
+			n++
+		}
+	}
+	return n
+}
+
+// openTarget jumps straight into the named provider or essentials screen.
+func (m *setupModel) openTarget(target string) error {
+	key := strings.ToLower(strings.TrimSpace(target))
+	switch key {
+	case "appearance", "theme", "visualizer", "vis":
+		m.menuCursor = 0
+		m.openAppearance()
+		return nil
+	case "startup", "folders", "directories", "general", "preferences":
+		m.menuCursor = 1
+		m.openStartup()
+		return nil
+	case "tools", "system", "yt-dlp", "ytdlp", "ffmpeg":
+		m.menuCursor = 2
+		m.openTools()
+		return nil
+	}
+	for i, p := range m.provs {
+		if key == p.key || key == p.section || slices.Contains(p.aliases, key) {
+			for mi, e := range m.menuEntries {
+				if e.kind == menuProvider && e.provIdx == i {
+					m.menuCursor = mi
+					break
+				}
+			}
+			m.startProvider(i)
+			return nil
+		}
+	}
+	var names []string
+	names = append(names, "appearance", "startup", "tools")
+	for _, p := range m.provs {
+		names = append(names, p.key)
+	}
+	return fmt.Errorf("unknown setup target %q (available: %s)", target, strings.Join(names, ", "))
 }
 
 func (m *setupModel) Init() tea.Cmd {
 	return func() tea.Msg { return tea.RequestWindowSize() }
 }
 
-// ----- Messages -----------------------------------------------------------
+// ----- Messages ----------------------------------------------------------
 
-type validateDoneMsg struct{ err error }
+// validateDoneMsg is the result of a probe. found holds each key that the
+// probe added or changed in its copy of the form values, such as the NetEase
+// user_id.
+type validateDoneMsg struct {
+	gen   uint64
+	err   error
+	found map[string]string
+}
 
 type spinTickMsg struct{}
 
@@ -501,16 +329,88 @@ func spinTickCmd() tea.Cmd {
 	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return spinTickMsg{} })
 }
 
-func runValidateCmd(spec providerSpec, values map[string]string) tea.Cmd {
+func runValidateCmd(gen uint64, spec providerSpec, values map[string]string) tea.Cmd {
 	return func() tea.Msg {
 		if spec.validate == nil {
-			return validateDoneMsg{}
+			return validateDoneMsg{gen: gen}
 		}
-		return validateDoneMsg{err: spec.validate(values)}
+		before := maps.Clone(values)
+		err := spec.validate(values)
+		found := make(map[string]string)
+		for k, v := range values {
+			if old, ok := before[k]; !ok || old != v {
+				found[k] = v
+			}
+		}
+		return validateDoneMsg{gen: gen, err: err, found: found}
 	}
 }
 
-// ----- Update -------------------------------------------------------------
+type chatsLoadedMsg struct {
+	gen     uint64
+	options []chatOption
+	checked map[int]bool
+	err     error
+	warn    error
+}
+
+func loadChatsCmd(gen uint64, spec providerSpec, values map[string]string) tea.Cmd {
+	return func() tea.Msg {
+		pick, err := spec.pickChats(values)
+		if err != nil {
+			return chatsLoadedMsg{gen: gen, err: err}
+		}
+		return chatsLoadedMsg{gen: gen, options: pick.options, checked: checkedChats(pick.options, pick.selected), warn: pick.warn}
+	}
+}
+
+// checkedChats marks the options that the configured ids select. It matches
+// by kind and number, so a stored access hash that went stale still matches.
+func checkedChats(options []chatOption, selected []string) map[int]bool {
+	wanted := make(map[string]struct{}, len(selected))
+	for _, id := range selected {
+		if key := chatKey(id); key != "" {
+			wanted[key] = struct{}{}
+		}
+	}
+	checked := make(map[int]bool, len(wanted))
+	for i, option := range options {
+		if key := chatKey(option.ID); key != "" {
+			if _, ok := wanted[key]; ok {
+				checked[i] = true
+			}
+		}
+	}
+	return checked
+}
+
+// chatKey reduces a peer id to kind:number, ignoring a stale access hash.
+func chatKey(id string) string {
+	parts := strings.Split(strings.TrimSpace(id), ":")
+	if len(parts) < 2 {
+		return ""
+	}
+	switch parts[0] {
+	case "u", "ch":
+		if len(parts) != 3 {
+			return ""
+		}
+	case "c":
+		if len(parts) != 2 {
+			return ""
+		}
+	default:
+		return ""
+	}
+	for _, part := range parts[1:] {
+		if _, err := strconv.ParseInt(part, 10, 64); err != nil {
+			return ""
+		}
+	}
+	return parts[0] + ":" + parts[1]
+}
+
+// ----- Update ------------------------------------------------------------
 
 func (m *setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -525,105 +425,351 @@ func (m *setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handlePaste(msg.Content)
 
 	case spinTickMsg:
-		if m.stage == stageValidating {
+		if m.stage == stageValidating || (m.stage == stageChats && m.chatLoading) {
 			m.spinFrame++
 			return m, spinTickCmd()
 		}
 		return m, nil
 
-	case validateDoneMsg:
-		return m.onValidateDone(msg.err)
-	}
-	return m, nil
-}
-
-// handlePaste appends bracketed-paste content into the active form field.
-// Newlines and other control characters are stripped — the wizard's fields
-// are all single-line, and pasted credentials often have a trailing newline
-// from the source app.
-func (m *setupModel) handlePaste(content string) (tea.Model, tea.Cmd) {
-	if content == "" || m.stage != stageForm || len(m.visible) == 0 {
-		return m, nil
-	}
-	clean := sanitizePaste(content)
-	if clean == "" {
-		return m, nil
-	}
-	field := m.provs[m.pidx].fields[m.visible[m.fcursor]]
-	m.values[field.key] += clean
-	return m, nil
-}
-
-func sanitizePaste(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		// Drop newlines and other ASCII control chars; keep spaces and tabs (tabs as space).
-		switch {
-		case r == '\n' || r == '\r':
-			continue
-		case r == '\t':
-			b.WriteRune(' ')
-		case r < 0x20:
-			continue
-		default:
-			b.WriteRune(r)
+	case chatsLoadedMsg:
+		if m.stage != stageChats || msg.gen != m.chatLoadGen {
+			return m, nil
 		}
+		m.chatLoading = false
+		m.chatItems = msg.options
+		m.chatChecked = msg.checked
+		if m.chatChecked == nil {
+			m.chatChecked = map[int]bool{}
+		}
+		m.chatErr, m.chatWarn = msg.err, msg.warn
+		m.chatCursor = 0
+		m.chatNames = make(map[string]string, len(msg.options))
+		for _, option := range msg.options {
+			if key := chatKey(option.ID); key != "" {
+				m.chatNames[key] = option.Name
+			}
+		}
+		return m, nil
+
+	case validateDoneMsg:
+		if m.stage != stageValidating || msg.gen != m.validateGen {
+			return m, nil
+		}
+		return m.onValidateDone(msg.err, msg.found)
+
+	case plexAuthStartedMsg, plexAuthApprovedMsg, plexAuthDoneMsg, plexSignOutDoneMsg, plexDiscardDoneMsg:
+		return m.plexUpdate(msg)
+
+	case soloistInstallDoneMsg, soloistPairDoneMsg:
+		return m.soloistUpdate(msg)
 	}
-	return b.String()
+	return m, nil
+}
+
+// handlePaste inserts bracketed-paste content into the active text field.
+func (m *setupModel) handlePaste(content string) (tea.Model, tea.Cmd) {
+	if content == "" {
+		return m, nil
+	}
+	switch m.stage {
+	case stageStartup:
+		m.startupPaste(content)
+		return m, nil
+	case stageTools:
+		m.toolsPaste(content)
+		return m, nil
+	case stageForm:
+		if len(m.visible) == 0 {
+			return m, nil
+		}
+		field := m.provs[m.pidx].fields[m.visible[m.fcursor]]
+		if field.key == keyPickChats {
+			return m, nil
+		}
+		val := m.values[field.key]
+		if m.editor.insertPaste(field, &val, m.prefilled, content) {
+			m.values[field.key] = val
+			m.clearFormErr()
+		}
+		return m, nil
+	}
+	return m, nil
 }
 
 func (m *setupModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "ctrl+c" {
+		m.stopSoloistWork()
+		if model, cmd, handled := m.quitPlex(); handled {
+			return model, cmd
+		}
 		return m, tea.Quit
 	}
 
 	switch m.stage {
 	case stageMenu:
 		return m.menuKey(msg)
+	case stageAppearance:
+		return m.appearanceKey(msg)
+	case stageStartup:
+		return m.startupKey(msg)
+	case stageTools:
+		return m.toolsKey(msg)
 	case stagePicker:
 		return m.pickerKey(msg)
 	case stageForm:
 		return m.formKey(msg)
+	case stageChats:
+		return m.chatsKey(msg)
+	case stageConfirm:
+		return m.confirmKey(msg)
+	case stageDisableConfirm:
+		return m.disableConfirmKey(msg)
 	case stageValidating:
-		// Ignore input while probing.
+		if m.plexRunning() {
+			return m.plexRunningKey(msg)
+		}
+		if m.soloistRunning() {
+			return m.soloistRunningKey(msg)
+		}
+		if msg.Code == tea.KeyEscape {
+			m.validateGen++
+			if len(m.visible) > 0 {
+				m.stage = stageForm
+			} else if m.provs[m.pidx].picker != nil {
+				m.stage = stagePicker
+			} else {
+				m.stage = stageMenu
+			}
+		}
 		return m, nil
+	case stagePlexServer:
+		return m.plexServerKey(msg)
+	case stageSoloistPrompt:
+		return m.soloistPromptKey(msg)
 	case stageResult:
 		return m.resultKey(msg)
 	}
 	return m, nil
 }
 
-func (m *setupModel) menuKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "q", "esc":
-		return m, tea.Quit
-	case "up", "k":
-		if m.menuCursor > 0 {
-			m.menuCursor--
+// ----- Menu Navigation & Filtering ---------------------------------------
+
+func (m *setupModel) visibleMenuEntries() []menuEntry {
+	if m.menuFilter == "" {
+		return m.menuEntries
+	}
+	out := make([]menuEntry, 0, len(m.menuFiltered))
+	for _, idx := range m.menuFiltered {
+		if idx >= 0 && idx < len(m.menuEntries) {
+			out = append(out, m.menuEntries[idx])
 		}
+	}
+	return out
+}
+
+func (m *setupModel) rebuildMenuFilter() {
+	q := strings.ToLower(strings.TrimSpace(m.menuFilter))
+	m.menuFiltered = m.menuFiltered[:0]
+	for i, e := range m.menuEntries {
+		if q == "" || strings.Contains(e.keywords, q) {
+			m.menuFiltered = append(m.menuFiltered, i)
+		}
+	}
+	if len(m.menuFiltered) == 0 {
+		m.menuCursor = 0
+	} else if m.menuCursor >= len(m.menuFiltered) {
+		m.menuCursor = len(m.menuFiltered) - 1
+	}
+	m.menuScroll = 0
+}
+
+func (m *setupModel) selectedMenuEntry() (menuEntry, bool) {
+	entries := m.visibleMenuEntries()
+	if len(entries) == 0 || m.menuCursor < 0 || m.menuCursor >= len(entries) {
+		return menuEntry{}, false
+	}
+	return entries[m.menuCursor], true
+}
+
+func (m *setupModel) menuKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.menuFiltering {
+		switch msg.Code {
+		case tea.KeyEscape:
+			m.menuFiltering = false
+			m.menuFilter = ""
+			m.rebuildMenuFilter()
+			return m, nil
+		case tea.KeyEnter:
+			m.menuFiltering = false
+			if entry, ok := m.selectedMenuEntry(); ok {
+				m.activateMenuEntry(entry)
+			}
+			return m, nil
+		case tea.KeyBackspace:
+			if m.menuFilter != "" {
+				m.menuFilter = removeLastRune(m.menuFilter)
+				m.rebuildMenuFilter()
+			}
+			return m, nil
+		case tea.KeyUp:
+			m.moveMenuCursor(-1)
+			return m, nil
+		case tea.KeyDown:
+			m.moveMenuCursor(1)
+			return m, nil
+		}
+		if len(msg.Text) > 0 && msg.Mod&(tea.ModCtrl|tea.ModAlt) == 0 {
+			m.menuFilter += msg.Text
+			m.rebuildMenuFilter()
+		}
+		return m, nil
+	}
+
+	switch msg.String() {
+	case "q":
+		return m, tea.Quit
+	case "esc":
+		if m.menuFilter != "" {
+			m.menuFilter = ""
+			m.rebuildMenuFilter()
+			return m, nil
+		}
+		return m, tea.Quit
+	case "/":
+		m.menuNotice = ""
+		m.menuFiltering = true
+		m.menuFilter = ""
+		m.rebuildMenuFilter()
+		return m, nil
+	case "up", "k":
+		m.menuNotice = ""
+		m.moveMenuCursor(-1)
 	case "down", "j":
-		if m.menuCursor < len(m.provs)-1 {
-			m.menuCursor++
+		m.menuNotice = ""
+		m.moveMenuCursor(1)
+	case "pgup":
+		m.menuNotice = ""
+		m.moveMenuCursor(-6)
+	case "pgdown":
+		m.menuNotice = ""
+		m.moveMenuCursor(6)
+	case "home", "g":
+		m.menuNotice = ""
+		m.menuCursor = 0
+		m.menuScroll = 0
+	case "end", "G":
+		m.menuNotice = ""
+		if n := len(m.visibleMenuEntries()); n > 0 {
+			m.menuCursor = n - 1
+		}
+	case "d":
+		if entry, ok := m.selectedMenuEntry(); ok && entry.kind == menuProvider {
+			spec := m.provs[entry.provIdx]
+			if spec.configured != nil && spec.configured(m.cfg) {
+				if err := config.SaveString("provider", spec.key); err != nil {
+					m.menuNotice = "Failed to set startup provider: " + err.Error()
+				} else {
+					m.reloadSnapshot()
+					m.menuNotice = "Startup provider set to " + spec.name
+				}
+			}
+		}
+	case "x":
+		if entry, ok := m.selectedMenuEntry(); ok && entry.kind == menuProvider {
+			spec := m.provs[entry.provIdx]
+			if spec.canDisable && spec.configured != nil && spec.configured(m.cfg) {
+				m.pidx = entry.provIdx
+				m.menuNotice = ""
+				m.stage = stageDisableConfirm
+			}
 		}
 	case "enter":
-		m.startProvider(m.menuCursor)
+		m.menuNotice = ""
+		if entry, ok := m.selectedMenuEntry(); ok {
+			m.activateMenuEntry(entry)
+		}
 	}
 	return m, nil
 }
 
+func (m *setupModel) moveMenuCursor(delta int) {
+	entries := m.visibleMenuEntries()
+	if len(entries) == 0 {
+		m.menuCursor = 0
+		return
+	}
+	m.menuCursor = clampIndex(m.menuCursor+delta, len(entries))
+}
+
+func (m *setupModel) activateMenuEntry(entry menuEntry) {
+	if entry.kind == menuGeneral {
+		switch entry.id {
+		case "appearance":
+			m.openAppearance()
+		case "startup":
+			m.openStartup()
+		case "tools":
+			m.openTools()
+		}
+		return
+	}
+	m.startProvider(entry.provIdx)
+}
+
+// ----- Provider Flow -----------------------------------------------------
+
 func (m *setupModel) startProvider(idx int) {
 	m.pidx = idx
 	m.values = map[string]string{}
+	spec := m.provs[idx]
+	if spec.prefill != nil {
+		maps.Copy(m.values, spec.prefill())
+	}
+	m.prefilled = maps.Clone(m.values)
 	m.fcursor = 0
+	m.formScroll = 0
 	m.pickerCursor = 0
+	m.pickerScroll = 0
+	m.editor.reset()
+	m.revealSecrets = false
+	m.formErr = nil
+	m.formErrKey = ""
 	m.resultErr = nil
 	m.resultText = ""
+	m.warnText = ""
+	m.resultNote = ""
 	m.resultWarning = false
+	m.resultDisabled = false
+	m.resultDefaultSet = false
 	m.awaitingSave = false
 	m.saveFailed = nil
+	m.signInLabel, m.signInAction, m.signInRequested = "", nil, false
+	m.chatLoadGen++
+	m.chatItems, m.chatChecked, m.chatCursor, m.chatErr, m.chatWarn, m.chatLoading = nil, nil, 0, nil, nil, false
+	m.chatTouched, m.chatNote = false, ""
+	m.chatNames = nil
+	m.resetPlex()
+	m.resetSoloist()
 
-	if m.provs[idx].picker != nil {
+	if spec.picker != nil {
+		m.pickerOpts = m.pickerOpts[:0]
+		// One snapshot for every option, so the options agree with each
+		// other. A config that does not load shows every option without
+		// a rule and the signed-out options of Plex.
+		cfg, _ := config.Load()
+		for _, opt := range spec.picker.options {
+			if opt.show == nil || opt.show(cfg) {
+				m.pickerOpts = append(m.pickerOpts, opt)
+			}
+		}
+		if savedChoice := m.values[spec.picker.key]; savedChoice != "" {
+			for i, opt := range m.pickerOpts {
+				if opt.value == savedChoice {
+					m.pickerCursor = i
+					break
+				}
+			}
+		}
 		m.stage = stagePicker
 	} else {
 		m.refreshVisibleFields()
@@ -642,12 +788,21 @@ func (m *setupModel) pickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.pickerCursor--
 		}
 	case "down", "j":
-		if m.pickerCursor < len(p.options)-1 {
+		if m.pickerCursor < len(m.pickerOpts)-1 {
 			m.pickerCursor++
 		}
+	case "home", "g":
+		m.pickerCursor = 0
+	case "end", "G":
+		m.pickerCursor = max(0, len(m.pickerOpts)-1)
 	case "enter":
-		m.values[p.key] = p.options[m.pickerCursor].value
-		// Pickers can short-circuit with no fields (e.g. ytmusic "default" / "off").
+		if m.pickerCursor >= len(m.pickerOpts) {
+			return m, nil
+		}
+		m.values[p.key] = m.pickerOpts[m.pickerCursor].value
+		m.clearFormErr()
+		m.editor.reset()
+		m.formScroll = 0
 		m.refreshVisibleFields()
 		if len(m.visible) == 0 {
 			return m.submitForm()
@@ -657,16 +812,48 @@ func (m *setupModel) pickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *setupModel) clearFormErr() {
+	m.formErr = nil
+	m.formErrKey = ""
+}
+
 func (m *setupModel) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if len(m.visible) == 0 {
-		// Defensive: shouldn't happen; submit anyway.
 		return m.submitForm()
 	}
 	field := m.provs[m.pidx].fields[m.visible[m.fcursor]]
 	cur := m.values[field.key]
 
+	// The chats field can open a checklist of the account dialogs.
+	if field.key == "chats" && m.provs[m.pidx].pickChats != nil && msg.String() == "ctrl+p" {
+		return m.openChats()
+	}
+	if field.key == keyPickChats {
+		switch {
+		case msg.Code == tea.KeyEnter:
+			return m.openChats()
+		case msg.Code == tea.KeySpace, msg.Code == tea.KeyBackspace, len(msg.Text) > 0:
+			return m, nil
+		}
+	}
+
+	if msg.String() == "ctrl+t" {
+		m.revealSecrets = !m.revealSecrets
+		return m, nil
+	}
+
 	switch msg.Code {
 	case tea.KeyEscape:
+		if m.formDirty() {
+			m.stage = stageConfirm
+			return m, nil
+		}
+		m.revealSecrets = false
+		m.clearFormErr()
+		if m.provs[m.pidx].picker != nil {
+			m.stage = stagePicker
+			return m, nil
+		}
 		m.stage = stageMenu
 		return m, nil
 	case tea.KeyUp:
@@ -675,7 +862,6 @@ func (m *setupModel) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyTab, tea.KeyDown:
-		// Shift+Tab arrives with ModShift; treat it as "previous field".
 		if msg.Mod&tea.ModShift != 0 {
 			if m.fcursor > 0 {
 				m.fcursor--
@@ -687,85 +873,350 @@ func (m *setupModel) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyEnter:
-		// Enter on the last field submits; otherwise advance.
 		if m.fcursor < len(m.visible)-1 {
 			m.fcursor++
 			return m, nil
 		}
 		return m.submitForm()
-	case tea.KeyBackspace:
-		if cur != "" {
-			m.values[field.key] = removeLastRune(cur)
-		}
-		return m, nil
-	case tea.KeySpace:
-		m.values[field.key] = cur + " "
-		return m, nil
 	}
 
-	// Treat ctrl+s / ctrl+d as submit shortcuts.
+	// Treat ctrl+s / ctrl+d as submit shortcuts from any field.
 	if s := msg.String(); s == "ctrl+s" || s == "ctrl+d" {
 		return m.submitForm()
 	}
 
-	if len(msg.Text) > 0 {
-		m.values[field.key] = cur + msg.Text
+	if _, changed := m.editor.applyKey(field, &cur, m.prefilled, msg); changed {
+		m.values[field.key] = cur
+		m.clearFormErr()
+	}
+	return m, nil
+}
+
+const chatPageSize = 12
+
+// chatsKey drives the chat checklist: space toggles, a and n mark everything
+// or nothing, and enter writes the picked ids into the chats field.
+func (m *setupModel) chatsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.chatLoading {
+		if msg.String() == "esc" {
+			m.chatLoadGen++
+			m.chatLoading = false
+			m.stage = stageForm
+		}
+		return m, nil
+	}
+	switch msg.String() {
+	case "esc", "q":
+		m.stage = stageForm
+	case "up", "k":
+		if m.chatCursor > 0 {
+			m.chatCursor--
+		}
+	case "down", "j":
+		if m.chatCursor < len(m.chatItems)-1 {
+			m.chatCursor++
+		}
+	case "pgup":
+		m.chatCursor = max(0, m.chatCursor-chatPageSize)
+	case "pgdown":
+		if n := len(m.chatItems); n > 0 {
+			m.chatCursor = min(n-1, m.chatCursor+chatPageSize)
+		}
+	case "home":
+		m.chatCursor = 0
+	case "end":
+		if n := len(m.chatItems); n > 0 {
+			m.chatCursor = n - 1
+		}
+	case " ", "space":
+		if len(m.chatItems) > 0 {
+			m.chatChecked[m.chatCursor] = !m.chatChecked[m.chatCursor]
+			m.chatTouched = true
+			m.chatNote = ""
+		}
+	case "a":
+		for i := range m.chatItems {
+			m.chatChecked[i] = true
+		}
+		m.chatTouched = true
+		m.chatNote = ""
+	case "n":
+		m.chatChecked = map[int]bool{}
+		m.chatTouched = true
+		m.chatNote = ""
+	case "enter":
+		m.applyChats()
+	}
+	return m, nil
+}
+
+// applyChats writes the checked ids into the chats field. Picking every chat
+// means no filter, so the field stays empty and chats created later appear too.
+func (m *setupModel) applyChats() {
+	if len(m.chatItems) == 0 {
+		m.stage = stageForm
+		return
+	}
+	if !m.chatTouched {
+		m.chatNote = "Nothing selected yet: space marks a chat, a marks all, n removes the filter."
+		return
+	}
+	m.chatNote = ""
+	selected := make([]string, 0, len(m.chatChecked))
+	for i, option := range m.chatItems {
+		if m.chatChecked[i] {
+			selected = append(selected, option.ID)
+		}
+	}
+	if len(selected) == len(m.chatItems) {
+		m.values["chats"] = ""
+	} else {
+		m.values["chats"] = strings.Join(selected, ", ")
+	}
+	if err := m.saveSection(); err != nil {
+		m.chatNote = "Not saved: " + err.Error()
+	} else {
+		m.chatNote = "Selection saved."
+		m.prefilled = maps.Clone(m.values)
+		m.reloadSnapshot()
+	}
+	spec := m.provs[m.pidx]
+	if m.fcursor < len(m.visible)-1 && spec.fields[m.visible[m.fcursor]].key == keyPickChats {
+		m.fcursor++
+	}
+	m.stage = stageForm
+}
+
+// openChats starts the chat checklist.
+func (m *setupModel) openChats() (tea.Model, tea.Cmd) {
+	spec := m.provs[m.pidx]
+	if spec.pickChats == nil {
+		return m, nil
+	}
+	m.chatLoadGen++
+	gen := m.chatLoadGen
+	m.stage = stageChats
+	m.chatLoading = true
+	m.chatErr, m.chatWarn = nil, nil
+	m.chatCursor = 0
+	m.chatTouched = false
+	return m, tea.Batch(spinTickCmd(), loadChatsCmd(gen, spec, maps.Clone(m.values)))
+}
+
+// chatsSummary says how many chats the field will keep.
+func (m *setupModel) chatsSummary() string {
+	note := m.chatNote
+	summary := m.chatsSelection()
+	if note == "" {
+		return summary
+	}
+	if summary == "" {
+		return note
+	}
+	return note + " " + summary
+}
+
+// chatsSelection describes the chats the field holds.
+func (m *setupModel) chatsSelection() string {
+	chats := setupChats(m.values["chats"])
+	if len(chats) == 0 {
+		return "No filter: every chat, group and bot."
+	}
+	if len(chats) == 1 {
+		if name := m.chatNames[chatKey(chats[0])]; name != "" {
+			return "1 chat selected: " + name + "."
+		}
+		return "1 chat selected."
+	}
+	names := make([]string, 0, len(chats))
+	for _, chat := range chats {
+		name := m.chatNames[chatKey(chat)]
+		if name == "" {
+			return fmt.Sprintf("%d chats selected.", len(chats))
+		}
+		names = append(names, name)
+	}
+	if len(names) <= 3 {
+		return fmt.Sprintf("%d chats selected: %s.", len(names), strings.Join(names, ", "))
+	}
+	return fmt.Sprintf("%d chats selected.", len(names))
+}
+
+func (m *setupModel) saveSection() error {
+	spec := m.provs[m.pidx]
+	if spec.extraValidate != nil {
+		if err := spec.extraValidate(m.values); err != nil {
+			return err
+		}
+	}
+	return config.SaveSection(spec.section, spec.body(m.values), spec.owned)
+}
+
+// formDirty reports whether any real (non-picker) field differs from the
+// prefilled values it started from.
+func (m *setupModel) formDirty() bool {
+	for k, v := range m.values {
+		if strings.HasPrefix(k, "_") {
+			continue
+		}
+		if m.prefilled[k] != v {
+			return true
+		}
+	}
+	for k, v := range m.prefilled {
+		if strings.HasPrefix(k, "_") {
+			continue
+		}
+		if m.values[k] != v {
+			return true
+		}
+	}
+	return false
+}
+
+// confirmKey handles the save-on-exit question.
+func (m *setupModel) confirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "y", "Y", "enter":
+		return m.submitForm()
+	case "n", "N":
+		m.revealSecrets = false
+		m.clearFormErr()
+		m.stage = stageMenu
+		return m, nil
+	case "esc":
+		m.stage = stageForm
+	}
+	return m, nil
+}
+
+// disableConfirmKey handles disabling a configured opt-in/section provider.
+func (m *setupModel) disableConfirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch strings.ToLower(msg.String()) {
+	case "y", "enter":
+		spec := m.provs[m.pidx]
+		if err := config.SaveSection(spec.section, []config.KeyValue{rawKV("enabled", "false")}, nil); err != nil {
+			m.menuNotice = "Failed to disable " + spec.name + ": " + err.Error()
+		} else {
+			m.reloadSnapshot()
+			m.menuNotice = "Disabled " + spec.name
+		}
+		m.stage = stageMenu
+	case "n", "esc":
+		m.stage = stageMenu
 	}
 	return m, nil
 }
 
 func (m *setupModel) submitForm() (tea.Model, tea.Cmd) {
 	spec := m.provs[m.pidx]
+	m.clearFormErr()
 
-	// Apply defaults for blank fields.
-	for _, f := range spec.fields {
+	// Apply defaults for blank visible fields.
+	for _, idx := range m.visible {
+		f := spec.fields[idx]
 		if m.values[f.key] == "" && f.defaultV != "" {
 			m.values[f.key] = f.defaultV
 		}
 	}
 
-	// Required-field check (only for visible fields).
+	// Client-side field checks keep the user inside the form so edits are never lost.
 	for i, idx := range m.visible {
 		f := spec.fields[idx]
-		if f.required && strings.TrimSpace(m.values[f.key]) == "" {
+		v := m.values[f.key]
+		var err error
+		if f.required && strings.TrimSpace(v) == "" {
+			err = fmt.Errorf("%s is required", f.label)
+		} else if name, ok := config.EnvRef(v); ok && os.Getenv(name) == "" {
+			err = fmt.Errorf("%s names an unset or empty environment variable. cliamp reads a $NAME or ${NAME} value from the environment", f.label)
+		}
+		if err != nil {
 			m.fcursor = i
-			m.resultErr = fmt.Errorf("%s is required", f.label)
-			m.resultText = ""
-			m.stage = stageResult
+			m.formErr = err
+			m.formErrKey = f.key
+			m.stage = stageForm
 			return m, nil
 		}
 	}
 
 	if spec.extraValidate != nil {
 		if err := spec.extraValidate(m.values); err != nil {
-			m.resultErr = err
-			m.stage = stageResult
+			m.formErr = err
+			m.formErrKey = ""
+			m.stage = stageForm
 			return m, nil
+		}
+	}
+
+	if spec.section == "plex" {
+		if model, cmd, done := m.submitPlex(); done {
+			return model, cmd
+		}
+	}
+	if spec.section == "spotify" {
+		if model, cmd, done := m.submitSoloist(); done {
+			return model, cmd
 		}
 	}
 
 	// Light URL sanity check before any network call.
 	if u, ok := m.values["url"]; ok && u != "" {
+		name, isRef := config.EnvRef(u)
+		if isRef {
+			u = os.Getenv(name)
+		}
 		clean := strings.TrimRight(u, "/")
 		if !looksLikeHTTPURL(clean) {
-			m.resultErr = fmt.Errorf("URL must start with http:// or https://")
-			m.stage = stageResult
+			for i, idx := range m.visible {
+				if spec.fields[idx].key == "url" {
+					m.fcursor = i
+					break
+				}
+			}
+			m.formErr = fmt.Errorf("URL must start with http:// or https://")
+			m.formErrKey = "url"
+			m.stage = stageForm
 			return m, nil
 		}
-		m.values["url"] = clean
+		if !isRef {
+			m.values["url"] = clean
+		}
 	}
 
+	m.revealSecrets = false
+
 	if spec.validate == nil {
-		// No probe; save immediately.
 		return m, m.persistAndDone(false)
 	}
 
+	m.validateGen++
 	m.stage = stageValidating
 	m.spinFrame = 0
-	return m, tea.Batch(spinTickCmd(), runValidateCmd(spec, m.values))
+	return m, tea.Batch(spinTickCmd(), runValidateCmd(m.validateGen, spec, envResolved(m.values)))
 }
 
-func (m *setupModel) onValidateDone(err error) (tea.Model, tea.Cmd) {
+// envResolved returns a copy of values in which each $NAME or ${NAME} value
+// holds the value of that environment variable.
+func envResolved(values map[string]string) map[string]string {
+	out := make(map[string]string, len(values))
+	for k, v := range values {
+		if name, ok := config.EnvRef(v); ok {
+			v = os.Getenv(name)
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// onValidateDone takes the keys that the probe found into the form values,
+// so the save writes them. A key that holds a $NAME or ${NAME} value keeps
+// that reference.
+func (m *setupModel) onValidateDone(err error, found map[string]string) (tea.Model, tea.Cmd) {
+	for k, v := range found {
+		if _, ok := config.EnvRef(m.values[k]); !ok {
+			m.values[k] = v
+		}
+	}
 	if err == nil {
 		return m, m.persistAndDone(false)
 	}
@@ -780,26 +1231,67 @@ func (m *setupModel) onValidateDone(err error) (tea.Model, tea.Cmd) {
 func (m *setupModel) persistAndDone(warn bool) tea.Cmd {
 	spec := m.provs[m.pidx]
 	body := spec.body(m.values)
-	if err := saveSection(spec.section, body); err != nil {
+	if err := config.SaveSection(spec.section, body, spec.owned); err != nil {
 		m.saveFailed = err
 		m.stage = stageResult
 		m.awaitingSave = false
 		return nil
 	}
+	m.reloadSnapshot()
 	m.stage = stageResult
 	m.awaitingSave = false
+	m.resultErr = nil
 	m.resultWarning = warn
+	m.resultDefaultSet = false
+	m.resultDisabled = isDisabledBody(body)
 	m.resultText = fmt.Sprintf("Saved [%s] section.", spec.section)
+	if m.resultDisabled {
+		m.resultText = fmt.Sprintf("Disabled [%s] section.", spec.section)
+	} else if spec.summary != nil {
+		if note := spec.summary(m.values); note != "" {
+			m.resultText = fmt.Sprintf("Saved [%s] section (%s).", spec.section, note)
+		}
+	}
+	m.signInLabel, m.signInAction = "", nil
+	if spec.signIn != nil && !warn && !m.resultDisabled {
+		m.signInLabel, m.signInAction = spec.signIn(m.values)
+	}
 	return nil
+}
+
+func isDisabledBody(body []config.KeyValue) bool {
+	for _, kv := range body {
+		if kv.Key == "enabled" && strings.EqualFold(strings.TrimSpace(kv.Value), "false") {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *setupModel) resultKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.awaitingSave {
 		switch strings.ToLower(msg.String()) {
+		case "q":
+			return m, tea.Quit
 		case "y":
 			m.persistAndDone(true)
 			return m, nil
-		case "n", "esc":
+		case "e", "esc":
+			m.awaitingSave = false
+			m.resultErr = nil
+			if len(m.visible) > 0 {
+				m.stage = stageForm
+			} else if m.provs[m.pidx].picker != nil {
+				m.stage = stagePicker
+			} else {
+				m.stage = stageMenu
+			}
+			return m, nil
+		case "r":
+			m.awaitingSave = false
+			m.resultErr = nil
+			return m.submitForm()
+		case "n":
 			m.awaitingSave = false
 			m.resultErr = nil
 			m.stage = stageMenu
@@ -808,8 +1300,29 @@ func (m *setupModel) resultKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if m.signInAction != nil && strings.ToLower(msg.String()) == "s" {
+		m.signInRequested = true
+		return m, tea.Quit
+	}
+
+	if strings.ToLower(msg.String()) == "d" &&
+		!m.resultDisabled && !m.resultDefaultSet && m.resultErr == nil && m.saveFailed == nil && m.pidx >= 0 {
+		spec := m.provs[m.pidx]
+		if !strings.EqualFold(m.cfg.Provider, spec.key) {
+			if err := config.SaveString("provider", spec.key); err != nil {
+				m.saveFailed = err
+			} else {
+				m.reloadSnapshot()
+				m.resultDefaultSet = true
+			}
+		}
+		return m, nil
+	}
+
 	switch msg.String() {
-	case "enter", "esc", "q", " ":
+	case "q":
+		return m, tea.Quit
+	case "enter", "esc", " ":
 		m.stage = stageMenu
 		return m, nil
 	}
@@ -817,7 +1330,7 @@ func (m *setupModel) resultKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 // refreshVisibleFields recomputes the visible-field index list based on
-// the current values map, then resets the cursor to a sensible position.
+// the current values map, then keeps the cursor in bounds.
 func (m *setupModel) refreshVisibleFields() {
 	spec := m.provs[m.pidx]
 	m.visible = m.visible[:0]
@@ -831,348 +1344,10 @@ func (m *setupModel) refreshVisibleFields() {
 	}
 }
 
-// ----- Rendering ----------------------------------------------------------
-
-var (
-	// Color choices match the existing player palette; ANSI numbers give
-	// good contrast against any terminal theme.
-	titleStyle  = lipgloss.NewStyle().Foreground(lipgloss.ANSIColor(10)).Bold(true)
-	hintStyle   = lipgloss.NewStyle().Foreground(lipgloss.ANSIColor(7))
-	dimStyle    = lipgloss.NewStyle().Foreground(lipgloss.ANSIColor(8))
-	accentStyle = lipgloss.NewStyle().Foreground(lipgloss.ANSIColor(11)).Bold(true)
-	errStyle    = lipgloss.NewStyle().Foreground(lipgloss.ANSIColor(9)).Bold(true)
-	okStyle     = lipgloss.NewStyle().Foreground(lipgloss.ANSIColor(10)).Bold(true)
-	warnStyle   = lipgloss.NewStyle().Foreground(lipgloss.ANSIColor(11)).Bold(true)
-	cardStyle   = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.ANSIColor(8)).
-			Padding(1, 2)
-	activeFieldStyle = lipgloss.NewStyle().
-				Border(lipgloss.NormalBorder(), false, false, false, true).
-				BorderForeground(lipgloss.ANSIColor(11)).
-				PaddingLeft(1)
-	inactiveFieldStyle = lipgloss.NewStyle().PaddingLeft(2)
-)
-
-const (
-	maxCardWidth = 78
-	logoLine1    = "  cliamp setup"
-	logoLine2    = "  configure remote providers"
-)
-
-func (m *setupModel) View() tea.View {
-	header := titleStyle.Render(logoLine1) + "\n" +
-		hintStyle.Render(logoLine2) + "\n"
-
-	var body string
-	switch m.stage {
-	case stageMenu:
-		body = m.viewMenu()
-	case stagePicker:
-		body = m.viewPicker()
-	case stageForm:
-		body = m.viewForm()
-	case stageValidating:
-		body = m.viewValidating()
-	case stageResult:
-		body = m.viewResult()
-	}
-
-	footer := "\n" + m.viewFooter()
-	view := tea.NewView(header + "\n" + body + footer)
-	view.AltScreen = true
-	return view
-}
-
-// card wraps body in the standard rounded-border card sized to the terminal.
-func (m *setupModel) card(body string) string {
-	return cardStyle.Width(min(maxCardWidth, m.viewWidth())).Render(body)
-}
-
-func (m *setupModel) viewMenu() string {
-	var b strings.Builder
-	b.WriteString(accentStyle.Render("Pick a provider to configure"))
-	b.WriteString("\n\n")
-	for i, p := range m.provs {
-		marker := "  "
-		nameRender := p.name
-		if i == m.menuCursor {
-			marker = accentStyle.Render("▸ ")
-			nameRender = accentStyle.Render(p.name)
-		}
-		b.WriteString(marker)
-		b.WriteString(nameRender)
-		b.WriteString("\n")
-		// Render the first intro line as a one-liner per item, faintly.
-		if len(p.intro) > 0 {
-			indent := "    "
-			b.WriteString(indent)
-			b.WriteString(hintStyle.Render(p.intro[0]))
-			b.WriteString("\n")
-		}
-	}
-	b.WriteString("\n")
-	b.WriteString(dimStyle.Render("config: " + m.cfgPath))
-	return m.card(b.String())
-}
-
-func (m *setupModel) viewPicker() string {
-	spec := m.provs[m.pidx]
-	p := spec.picker
-	var b strings.Builder
-	b.WriteString(accentStyle.Render(spec.name))
-	b.WriteString("\n\n")
-	for _, line := range spec.intro {
-		b.WriteString(hintStyle.Render(line))
-		b.WriteString("\n")
-	}
-	b.WriteString("\n")
-	b.WriteString(accentStyle.Render(p.label))
-	b.WriteString("\n\n")
-	for i, opt := range p.options {
-		marker := "  "
-		text := opt.label
-		if i == m.pickerCursor {
-			marker = accentStyle.Render("▸ ")
-			text = accentStyle.Render(opt.label)
-		}
-		b.WriteString(marker)
-		b.WriteString(text)
-		b.WriteString("\n")
-	}
-	return m.card(b.String())
-}
-
-func (m *setupModel) viewForm() string {
-	spec := m.provs[m.pidx]
-	var b strings.Builder
-	b.WriteString(accentStyle.Render(spec.name))
-	b.WriteString("\n\n")
-	for _, line := range spec.intro {
-		b.WriteString(hintStyle.Render(line))
-		b.WriteString("\n")
-	}
-	b.WriteString("\n")
-
-	for i, idx := range m.visible {
-		f := spec.fields[idx]
-		val := m.values[f.key]
-		display := val
-		if f.secret {
-			display = strings.Repeat("•", utf8.RuneCountInString(val))
-		}
-		labelLine := f.label
-		if f.required {
-			labelLine += accentStyle.Render(" *")
-		}
-		valueLine := display
-		if i == m.fcursor {
-			// Active: show cursor caret at end of value.
-			valueLine = display + accentStyle.Render("▎")
-			block := labelLine + "\n" + valueLine
-			if f.help != "" {
-				block += "\n" + dimStyle.Render(f.help)
-			}
-			b.WriteString(activeFieldStyle.Render(block))
-		} else {
-			if valueLine == "" {
-				valueLine = dimStyle.Render("(empty)")
-			}
-			block := labelLine + "\n" + valueLine
-			b.WriteString(inactiveFieldStyle.Render(block))
-		}
-		b.WriteString("\n\n")
-	}
-	return m.card(strings.TrimRight(b.String(), "\n"))
-}
-
-func (m *setupModel) viewValidating() string {
-	frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
-	frame := frames[m.spinFrame%len(frames)]
-	body := accentStyle.Render(frame) + " " +
-		"Verifying connection to " + m.provs[m.pidx].name + "…"
-	return cardStyle.Width(min(maxCardWidth, m.viewWidth())).Render(body)
-}
-
-func (m *setupModel) viewResult() string {
-	spec := m.provs[m.pidx]
-	var b strings.Builder
-	b.WriteString(accentStyle.Render(spec.name))
-	b.WriteString("\n\n")
-
-	if m.saveFailed != nil {
-		b.WriteString(errStyle.Render("✗ Failed to write config"))
-		b.WriteString("\n\n")
-		b.WriteString(m.saveFailed.Error())
-		b.WriteString("\n\n")
-		b.WriteString(hintStyle.Render("Press any key to return to the menu."))
-		return m.card(b.String())
-	}
-
-	if m.awaitingSave {
-		b.WriteString(errStyle.Render("✗ Validation failed"))
-		b.WriteString("\n\n")
-		b.WriteString(m.resultErr.Error())
-		b.WriteString("\n\n")
-		b.WriteString(hintStyle.Render("The config will still load on next launch — useful when the server is offline now."))
-		b.WriteString("\n\n")
-		b.WriteString(accentStyle.Render("Save anyway?  ") + "[y/N]")
-		return m.card(b.String())
-	}
-
-	if m.resultErr != nil {
-		b.WriteString(errStyle.Render("✗ "))
-		b.WriteString(m.resultErr.Error())
-		b.WriteString("\n\n")
-		b.WriteString(hintStyle.Render("Press any key to return to the menu."))
-		return m.card(b.String())
-	}
-
-	if m.resultWarning {
-		b.WriteString(warnStyle.Render("⚠ Saved without verification"))
-	} else {
-		b.WriteString(okStyle.Render("✓ " + m.resultText))
-	}
-	b.WriteString("\n\n")
-	b.WriteString(dimStyle.Render(m.cfgPath))
-	b.WriteString("\n\n")
-	b.WriteString(hintStyle.Render("Press any key to configure another provider, or q to quit."))
-	return m.card(b.String())
-}
-
-func (m *setupModel) viewFooter() string {
-	var keys string
-	switch m.stage {
-	case stageMenu:
-		keys = "↑/↓ pick   enter select   q quit"
-	case stagePicker:
-		keys = "↑/↓ pick   enter confirm   esc back"
-	case stageForm:
-		keys = "↑/↓ field   enter submit   esc back"
-	case stageValidating:
-		keys = "ctrl+c cancel"
-	case stageResult:
-		if m.awaitingSave {
-			keys = "y save anyway   n cancel"
-		} else {
-			keys = "any key continue   q quit"
-		}
-	}
-	return dimStyle.Render(keys)
-}
-
-func (m *setupModel) viewWidth() int {
-	if m.w <= 4 {
-		return maxCardWidth
-	}
-	return m.w - 2
-}
-
-// ----- Helpers ------------------------------------------------------------
-
 func looksLikeHTTPURL(s string) bool {
 	u, err := url.Parse(s)
 	if err != nil {
 		return false
 	}
 	return u.Scheme == "http" || u.Scheme == "https"
-}
-
-func configFilePath() (string, error) {
-	dir, err := appdir.Dir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "config.toml"), nil
-}
-
-// removeLastRune trims the final UTF-8 rune from s.
-func removeLastRune(s string) string {
-	if len(s) > 0 {
-		_, size := utf8.DecodeLastRuneInString(s)
-		return s[:len(s)-size]
-	}
-	return s
-}
-
-// saveSection rewrites or appends a [section] block in config.toml. The
-// body is the raw TOML between the header and the next section/EOF; it
-// must not contain a header line itself. Existing content for the same
-// section is replaced; everything else is preserved as-is.
-func saveSection(section, body string) error {
-	path, err := configFilePath()
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-
-	header := "[" + section + "]"
-	block := header + "\n" + strings.TrimRight(body, "\n") + "\n"
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		return os.WriteFile(path, []byte(block), 0o644)
-	}
-
-	lines := strings.Split(string(data), "\n")
-	start, end := findSection(lines, section)
-	if start < 0 {
-		out := strings.TrimRight(string(data), "\n")
-		if out != "" {
-			out += "\n\n"
-		}
-		out += block
-		return os.WriteFile(path, []byte(out), 0o644)
-	}
-
-	before := strings.TrimRight(strings.Join(lines[:start], "\n"), "\n")
-	after := ""
-	if end < len(lines) {
-		after = strings.TrimLeft(strings.Join(lines[end:], "\n"), "\n")
-	}
-	var b strings.Builder
-	if before != "" {
-		b.WriteString(before)
-		b.WriteString("\n\n")
-	}
-	b.WriteString(block)
-	if after != "" {
-		b.WriteString("\n")
-		b.WriteString(after)
-		if !strings.HasSuffix(after, "\n") {
-			b.WriteString("\n")
-		}
-	}
-	return os.WriteFile(path, []byte(b.String()), 0o644)
-}
-
-// findSection returns [start, end) line indices for the [name] block in
-// lines, where start points at the header line and end points at the
-// next section header (or len(lines) if it's the last block). Returns
-// (-1, -1) if the section is absent.
-func findSection(lines []string, name string) (int, int) {
-	target := "[" + strings.ToLower(name) + "]"
-	start := -1
-	for i, l := range lines {
-		t := strings.ToLower(strings.TrimSpace(l))
-		if t == target {
-			start = i
-			break
-		}
-	}
-	if start < 0 {
-		return -1, -1
-	}
-	for i := start + 1; i < len(lines); i++ {
-		t := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
-			return start, i
-		}
-	}
-	return start, len(lines)
 }

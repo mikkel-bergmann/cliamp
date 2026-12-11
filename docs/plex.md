@@ -1,23 +1,95 @@
 # Plex Media Server
 
-cliamp can stream music directly from your Plex Media Server, giving you access to your full Plex music library, including any library served by PlexAmp. Streaming uses the same Plex HTTP API that official Plex clients use; no extra software is required.
+Use cliamp to stream music from Plex Media Server, including any library served by PlexAmp. Streaming uses the Plex HTTP API. You do not need extra software.
 
-> **Quick start:** run `cliamp setup` for a guided TUI that prompts for the server URL and `X-Plex-Token`, pings the server to verify the token, and writes the `[plex]` block for you. Manual setup steps are below.
+> **Quick start:** Run `cliamp setup`, select **Sign in with Plex**, approve
+> cliamp in the browser, and select a server. cliamp discovers and verifies
+> local, remote, and relay connections automatically. Manual setup remains
+> available.
 
 ## Prerequisites
 
-- Plex Media Server running and reachable on your network (or remotely)
+- Plex Media Server running and signed in to your Plex account
 - At least one music library configured in Plex
-- Your `X-Plex-Token` (see below)
 
-## Finding your X-Plex-Token
+For access away from home, enable Plex Remote Access. Plex Relay is the
+fallback when no direct connection answers in time.
 
-1. Open Plex Web in a browser and sign in
-2. Browse to any item in your music library
-3. Click the **···** menu → **Get Info** → **View XML**
-4. In the URL of the XML page, copy the value of the `X-Plex-Token` query parameter
+## Browser sign-in
 
-Alternatively, follow the [official Plex guide](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
+Run `cliamp setup`, select **Plex Media Server**, and keep the recommended
+browser sign-in option. cliamp opens the Plex-hosted authorization page and
+waits for approval. If more than one server is available, select one in the
+wizard. The chosen server and a stable identifier for this cliamp installation
+are saved in `[plex]`:
+
+```toml
+[plex]
+url       = "https://192-168-1-10.0123abcd.plex.direct:32400"
+token     = "xxxxxxxxxxxxxxxxxxxx"
+client_id = "written-by-sign-in"
+server_id = "written-by-sign-in"
+```
+
+Setup writes `client_id` and `server_id`; do not set them by hand. With both
+set, cliamp finds the server through plex.tv and does not use `url`.
+
+On every start, cliamp asks Plex for the selected server's current connection
+addresses and checks them at the same time. It prefers a secure local address,
+then a plain-HTTP local address, then a secure direct remote address, and
+finally a secure relay. It does not wait long for a better address: when one
+address has answered, a better one must answer within 100 ms. A slow secure
+local address can therefore lose to a plain-HTTP local one, and a slow direct
+address to a relay. Public plain-HTTP addresses are never selected. Before cliamp sends the token to an address, it asks the address,
+without the token, whether it is the selected server.
+
+cliamp keeps the address it found until it exits. After a network change,
+restart cliamp to find the server again.
+
+On a plain-HTTP local address the token travels unencrypted inside the local
+network. Use the manual setup with an `https://` URL where you do not trust
+that network.
+
+This means the same configuration can move between home and work without
+hard-coding a `192.168.x.x` address. Remote playback still requires the Plex
+server to advertise a reachable remote or relay connection.
+
+## Change the music libraries
+
+Run `cliamp setup`, select **Plex Media Server**, and choose **Change music
+libraries**. Setup shows this option while `[plex]` holds a token. It changes
+only `libraries` and keeps the saved login. Leave the field blank to load
+every music library. Restart cliamp if it is running.
+
+## Sign out
+
+Run `cliamp setup`, select **Plex Media Server**, and choose **Sign out and
+remove saved credentials**. To change the server or the login type, sign out
+and sign in again.
+
+- After a browser sign-in, cliamp asks Plex to revoke the token, checks that
+  Plex no longer accepts it, and removes `token`, `server_id`, `url`, and
+  `libraries` from `[plex]`.
+- A manual token was copied from Plex Web and belongs to that session, so
+  cliamp does not revoke it. It removes `token` and `libraries` and keeps the
+  server URL.
+
+`client_id` stays, so a later sign-in is the same Plex device. If Plex cannot be reached or still accepts the
+token, cliamp removes it anyway and asks you to remove the device under
+**Authorized Devices** in your Plex account. Restart a running cliamp, which
+keeps the token in memory.
+
+## Manual token setup
+
+To configure a fixed server URL instead, select the manual option in setup or
+find an `X-Plex-Token`:
+
+1. Open Plex Web in a browser and sign in.
+2. Browse to an item in the music library.
+3. Click the **···** menu → **Get Info** → **View XML**.
+4. Copy the `X-Plex-Token` query parameter value from the XML page URL.
+
+You can also follow the [official Plex guide](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
 
 ## Configuration
 
@@ -32,31 +104,41 @@ libraries = ["Music", "Jazz"]
 
 | Key | Description |
 |-----|-------------|
-| `url` | Base URL of your Plex Media Server, including port (default `32400`) |
-| `token` | Your `X-Plex-Token` for authentication |
-| `libraries` | Optional comma-separated list of music library names to load. When omitted, all music libraries are loaded. Names are matched case-insensitively. |
+| `url` | Plex Media Server base URL, including port (default `32400`) |
+| `token` | `X-Plex-Token` for authentication |
+| `client_id` | Written by browser sign-in: the ID of this cliamp installation. Do not set it by hand |
+| `server_id` | Written by browser sign-in: the ID of the selected server. Do not set it by hand |
+| `libraries` | Optional comma-separated music library names to load. If omitted, cliamp loads all music libraries. Name matching is case-insensitive. Search results are limited to these libraries too. |
 
-If you access Plex remotely via `app.plex.tv`, you can still use a direct server URL if your server has remote access enabled, or use your server's `plex.direct` URL from the Plex Web address bar.
+When both `client_id` and `server_id` are set, cliamp finds the server
+through plex.tv and does not use `url`. Leave both out for a fixed manual URL. Do not copy them between installations; rerun browser sign-in on
+the other computer so Plex lists it as a separate authorized device.
 
 ## Usage
 
-Once configured, **Plex** appears as a provider in the cliamp TUI alongside Radio, Navidrome, Spotify, etc.
+After configuration, **Plex** appears in the cliamp provider list.
 
-The provider exposes your music library as a flat list of albums, labelled:
+The provider shows audio playlists and the music library under two headers:
 
-```
+```text
+── Playlists ──
+GOOD
+All Music
+drums
+
+── Albums ──
 Artist - Album Title (Year)
 ```
 
-Select an album to load its tracks, then play as normal.
+Select a playlist or album to load its tracks. Smart playlists are included. They resolve to current server content.
 
-To start cliamp with Plex as the default provider:
+Start cliamp with Plex as the default provider:
 
 ```bash
 cliamp --provider plex
 ```
 
-Or set it persistently in config:
+Or set it in configuration:
 
 ```toml
 provider = "plex"
@@ -64,18 +146,25 @@ provider = "plex"
 
 ## How it works
 
-cliamp calls the Plex HTTP API to enumerate your music libraries and albums. When you select an album, it fetches the track list and constructs authenticated streaming URLs of the form:
+cliamp calls the Plex HTTP API to list audio playlists (`/playlists`) and music library albums. When you select an entry, cliamp gets its track list from the playlist-items or album-children endpoint. Queues, playlists, favorites, history, resume state and IPC keep only a token-free path:
 
 ```
-http://<server>:32400/library/parts/<partID>/<timestamp>/file.<ext>?X-Plex-Token=<token>
+plex:track:<serverID>:<ratingKey>
 ```
 
-These are direct file-serve URLs. Plex serves the original file without transcoding, and cliamp's existing HTTP streaming pipeline handles playback. All formats supported by cliamp (MP3, FLAC, AAC, OGG, OPUS, WAV, etc.) work as long as the original file format is one of them.
+When playback starts, cliamp resolves that path to the Plex part URL in memory and adds your token to the request. The `serverID` is the server's Plex machine identifier, so a saved path from another server is reported as an error instead of playing a different track. The token is not written into new track paths. Entries saved by an earlier cliamp version keep the full stream URL, token included, until you remove them. The part URLs serve files directly. Plex serves the original file without transcoding: cliamp asks for it with `download=1`, as Plexamp does, so Plex does not check the file against a client profile. Without it Plex refuses FLAC files it has analyzed with HTTP 500. cliamp handles playback through its HTTP streaming pipeline. cliamp can play MP3, FLAC, AAC, OGG, OPUS, WAV, and other supported source formats.
+
+## Troubleshooting
+
+### macOS: `dial tcp ... connect: no route to host`
+
+If cliamp reports `no route to host` for a Plex server on the LAN, but `curl` works with the same URL, macOS likely denies Local Network access to the app. macOS blocks the connection before it sends a packet and reports a routing error.
+
+Fix: Open **System Settings > Privacy & Security > Local Network**. Enable access for the terminal app, such as Terminal, iTerm2, or Ghostty. Then restart cliamp. If the terminal is not listed, turn an entry off and on. Or reset the permission database with `tccutil reset All`, then restart the terminal so macOS prompts again.
 
 ## Known limitations
 
-- **No scrobbling**: play counts are not reported back to Plex
-- **No playlist write-back**: cliamp cannot create or modify Plex playlists
-- **Token is long-lived**: store it carefully; it grants full access to your Plex account
-- **Album list is flat**: no artist drill-down; search by scrolling or using cliamp's search
-- **No Plex playlists**: only library albums are exposed (Plex user-created playlists are not yet surfaced)
+- **No scrobbling**: cliamp does not report play counts to Plex.
+- **No playlist write-back**: cliamp cannot create or change Plex playlists.
+- **Token is long-lived**: Store it safely. It gives full access to the Plex account.
+- **Album list is flat**: Artist drill-down is not available. Search by scrolling or with cliamp search.

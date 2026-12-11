@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bjarneo/cliamp/internal/appdir"
+	"github.com/bjarneo/cliamp/internal/fileutil"
 
 	"google.golang.org/api/youtube/v3"
 )
@@ -16,8 +17,11 @@ import (
 // musicCategoryID is the YouTube video category for Music.
 const musicCategoryID = "10"
 
+var classificationMu sync.Mutex
+
 // classificationCache maps playlist ID → true if the playlist is music.
 type classificationCache struct {
+	Scope string          `json:"scope"`
 	Music map[string]bool `json:"music"` // playlist ID → is music
 }
 
@@ -31,7 +35,7 @@ func classificationCachePath() string {
 }
 
 // loadClassification loads cached playlist classifications from disk.
-func loadClassification() map[string]bool {
+func loadClassification(scope string) map[string]bool {
 	data, err := os.ReadFile(classificationCachePath())
 	if err != nil {
 		return nil
@@ -40,26 +44,36 @@ func loadClassification() map[string]bool {
 	if err := json.Unmarshal(data, &cache); err != nil {
 		return nil
 	}
+	if cache.Scope != scope {
+		return nil
+	}
 	return cache.Music
 }
 
-// saveClassification writes playlist classifications to disk.
-func saveClassification(music map[string]bool) {
-	cache := classificationCache{Music: music}
-	data, _ := json.MarshalIndent(cache, "", "  ")
+// saveClassification writes playlist classifications atomically to disk.
+func saveClassification(scope string, music map[string]bool) {
 	path := classificationCachePath()
-	os.MkdirAll(filepath.Dir(path), 0o700)
-	os.WriteFile(path, data, 0o600)
+	if path == "" {
+		return
+	}
+	cache := classificationCache{Scope: scope, Music: music}
+	data, err := json.MarshalIndent(cache, "", "  ")
+	if err != nil {
+		return
+	}
+	classificationMu.Lock()
+	defer classificationMu.Unlock()
+	_ = fileutil.WriteFileAtomic(path, data, 0o600)
 }
 
 // classifyPlaylists determines which playlists contain music content by
 // sampling one video from each and checking its category.
 // Returns a map of playlist ID → true (music) / false (not music).
 // Results are cached to disk to avoid repeated API calls.
-func classifyPlaylists(ctx context.Context, svc *youtube.Service, playlists []playlistEntry, existing map[string]bool) map[string]bool {
+func classifyPlaylists(ctx context.Context, svc *youtube.Service, playlists []playlistEntry, existing map[string]bool, scope string) map[string]bool {
 	cached := existing
 	if cached == nil {
-		cached = loadClassification()
+		cached = loadClassification(scope)
 	}
 	if cached == nil {
 		cached = make(map[string]bool)
@@ -110,13 +124,16 @@ func classifyPlaylists(ctx context.Context, svc *youtube.Service, playlists []pl
 	wg.Wait()
 	close(sampleCh)
 
-	// Collect video IDs for batch category lookup.
-	videoToPlaylist := make(map[string]string) // videoID → playlistID
+	// Collect video IDs for batch category lookup. Multiple playlists can start
+	// with the same video ID, so map each video ID to all playlists sampling it.
+	videoToPlaylists := make(map[string][]string) // videoID → []playlistID
 	var videoIDs []string
 	for s := range sampleCh {
 		if s.videoID != "" {
-			videoToPlaylist[s.videoID] = s.playlistID
-			videoIDs = append(videoIDs, s.videoID)
+			if _, seen := videoToPlaylists[s.videoID]; !seen {
+				videoIDs = append(videoIDs, s.videoID)
+			}
+			videoToPlaylists[s.videoID] = append(videoToPlaylists[s.videoID], s.playlistID)
 		} else {
 			// No video found — default to non-music.
 			cached[s.playlistID] = false
@@ -135,7 +152,7 @@ func classifyPlaylists(ctx context.Context, svc *youtube.Service, playlists []pl
 		if err != nil {
 			// On error, default unclassified to non-music.
 			for _, vid := range batch {
-				if plID, ok := videoToPlaylist[vid]; ok {
+				for _, plID := range videoToPlaylists[vid] {
 					cached[plID] = false
 				}
 			}
@@ -143,8 +160,10 @@ func classifyPlaylists(ctx context.Context, svc *youtube.Service, playlists []pl
 		}
 
 		for _, v := range vResp.Items {
-			plID := videoToPlaylist[v.Id]
-			cached[plID] = (v.Snippet.CategoryId == musicCategoryID)
+			isMusic := v.Snippet.CategoryId == musicCategoryID
+			for _, plID := range videoToPlaylists[v.Id] {
+				cached[plID] = isMusic
+			}
 		}
 	}
 
@@ -155,7 +174,7 @@ func classifyPlaylists(ctx context.Context, svc *youtube.Service, playlists []pl
 		}
 	}
 
-	saveClassification(cached)
+	saveClassification(scope, cached)
 	return cached
 }
 
@@ -167,8 +186,8 @@ type playlistEntry struct {
 }
 
 // classifyWithTimeout runs classification with a timeout.
-func classifyWithTimeout(svc *youtube.Service, playlists []playlistEntry, timeout time.Duration, existing map[string]bool) map[string]bool {
+func classifyWithTimeout(svc *youtube.Service, playlists []playlistEntry, timeout time.Duration, existing map[string]bool, scope string) map[string]bool {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return classifyPlaylists(ctx, svc, playlists, existing)
+	return classifyPlaylists(ctx, svc, playlists, existing, scope)
 }

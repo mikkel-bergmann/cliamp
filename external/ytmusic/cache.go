@@ -1,22 +1,32 @@
 package ytmusic
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/bjarneo/cliamp/internal/appdir"
+	"github.com/bjarneo/cliamp/internal/fileutil"
 	"github.com/bjarneo/cliamp/playlist"
 )
 
 // cacheTTL is how long cached playlist/track data is considered fresh.
 // After this, data is refetched from the API on next access.
-const cacheTTL = 24 * time.Hour
+const (
+	cacheTTL             = 24 * time.Hour
+	maxTrackCacheEntries = 1000
+)
+
+var snapshotMu sync.Mutex
 
 // ytCache stores playlists and tracks on disk for fast startup.
 // Path: ~/.config/cliamp/ytmusic_cache.json
 type ytCache struct {
+	Scope       string                     `json:"scope"`
 	Playlists   []playlistEntry            `json:"playlists,omitempty"`
 	PlaylistsAt time.Time                  `json:"playlists_at"`
 	Tracks      map[string]cachedTrackList `json:"tracks,omitempty"`
@@ -35,18 +45,37 @@ func ytCachePath() string {
 	return filepath.Join(dir, "ytmusic_cache.json")
 }
 
-func newYTCache() *ytCache {
-	return &ytCache{Tracks: make(map[string]cachedTrackList)}
+func newYTCache(scope string) *ytCache {
+	return &ytCache{Scope: scope, Tracks: make(map[string]cachedTrackList)}
 }
 
-func loadYTCache() *ytCache {
+func storedOAuthCacheScope(clientID string) string {
+	identity := ""
+	if creds, err := credsFile.Load(); err == nil && creds.RefreshToken != "" {
+		identity = creds.RefreshToken
+	}
+	return oauthCacheScope(clientID, identity)
+}
+
+func oauthCacheScope(clientID, identity string) string {
+	if identity == "" {
+		identity = "unauthenticated"
+	}
+	sum := sha256.Sum256([]byte(clientID + "\x00" + identity))
+	return fmt.Sprintf("oauth:%x", sum)
+}
+
+func loadYTCache(scope string) *ytCache {
 	data, err := os.ReadFile(ytCachePath())
 	if err != nil {
-		return newYTCache()
+		return newYTCache(scope)
 	}
 	var c ytCache
 	if err := json.Unmarshal(data, &c); err != nil {
-		return newYTCache()
+		return newYTCache(scope)
+	}
+	if c.Scope != scope {
+		return newYTCache(scope)
 	}
 	if c.Tracks == nil {
 		c.Tracks = make(map[string]cachedTrackList)
@@ -64,7 +93,7 @@ func (c *ytCache) snapshot() []byte {
 	return data
 }
 
-// save writes previously-snapshotted data to disk. Safe to call without a lock.
+// saveSnapshot writes previously-snapshotted data atomically to disk.
 func saveSnapshot(data []byte) {
 	if data == nil {
 		return
@@ -73,8 +102,9 @@ func saveSnapshot(data []byte) {
 	if path == "" {
 		return
 	}
-	os.MkdirAll(filepath.Dir(path), 0o700)
-	os.WriteFile(path, data, 0o600)
+	snapshotMu.Lock()
+	defer snapshotMu.Unlock()
+	_ = fileutil.WriteFileAtomic(path, data, 0o600)
 }
 
 func (c *ytCache) playlistsFresh() bool {
@@ -98,6 +128,9 @@ func (c *ytCache) setPlaylists(pl []playlistEntry) {
 }
 
 func (c *ytCache) setTracks(playlistID string, tracks []playlist.Track) {
+	if _, exists := c.Tracks[playlistID]; !exists && len(c.Tracks) >= maxTrackCacheEntries {
+		clear(c.Tracks)
+	}
 	c.Tracks[playlistID] = cachedTrackList{
 		Items:     tracks,
 		FetchedAt: time.Now(),

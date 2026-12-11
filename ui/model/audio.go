@@ -1,43 +1,47 @@
 package model
 
 import (
-	"fmt"
-	"strconv"
 	"strings"
 	"time"
 )
 
-const speedSaveDebounce = time.Second
+const (
+	speedSaveDebounce = time.Second
+	eqSaveDebounce    = time.Second
+)
 
-// SetEQPreset sets the preset by name. If it matches a built-in preset,
-// those bands are applied. Otherwise the name is used as a custom label.
-// If bands is non-nil, they are applied regardless of whether the name matches.
+// SetEQPreset sets a built-in preset by name. Supplying bands selects the
+// persistent Custom slot and uses name as its optional label.
 func (m *Model) SetEQPreset(name string, bands *[10]float64) {
 	m.eqCustomLabel = ""
+	if bands != nil {
+		m.eqPresetIdx = -1
+		if name != "" && !strings.EqualFold(name, "Custom") {
+			m.eqCustomLabel = name
+		}
+		m.applyEQBands(*bands)
+		m.eqCustomBands = m.player.EQBands()
+		return
+	}
 
 	// Check built-in presets first.
 	for i, p := range eqPresets {
 		if strings.EqualFold(p.Name, name) {
 			m.eqPresetIdx = i
-			if bands != nil {
-				for j, gain := range bands {
-					m.player.SetEQBand(j, gain)
-				}
-			} else {
-				m.applyEQPreset()
-			}
+			m.applyEQPreset()
 			return
 		}
 	}
 
-	// Custom label — set bands if provided, otherwise keep current.
+	// "Custom" restores the saved curve. Other names keep the current bands and
+	// use the name as a plugin-defined label.
 	m.eqPresetIdx = -1
-	m.eqCustomLabel = name
-	if bands != nil {
-		for i, gain := range bands {
-			m.player.SetEQBand(i, gain)
-		}
+	if name == "" || strings.EqualFold(name, "Custom") {
+		m.applyEQBands(m.eqCustomBands)
+		return
 	}
+	m.eqCustomLabel = name
+	m.eqCustomBands = m.player.EQBands()
 }
 
 // EQPresetName returns the current preset name, or "Custom".
@@ -56,40 +60,75 @@ func (m *Model) applyEQPreset() {
 	if m.eqPresetIdx < 0 || m.eqPresetIdx >= len(eqPresets) {
 		return
 	}
-	bands := eqPresets[m.eqPresetIdx].Bands
+	m.applyEQBands(eqPresets[m.eqPresetIdx].Bands)
+}
+
+func (m *Model) applyEQBands(bands [eqBandCount]float64) {
 	for i, gain := range bands {
 		m.player.SetEQBand(i, gain)
 	}
 }
 
+func (m *Model) setCustomEQBand(band int, gain float64) {
+	m.player.SetEQBand(band, gain)
+	m.eqPresetIdx = -1
+	m.eqCustomLabel = ""
+	m.eqCustomBands = m.player.EQBands()
+	m.scheduleEQSave()
+}
+
+func (m *Model) cycleEQPreset() {
+	if m.eqPresetIdx >= len(eqPresets)-1 {
+		m.eqPresetIdx = -1
+		m.applyEQBands(m.eqCustomBands)
+		return
+	}
+	m.eqPresetIdx++
+	m.applyEQPreset()
+}
+
+func (m *Model) previousEQPreset() {
+	switch {
+	case m.eqPresetIdx < 0:
+		m.eqPresetIdx = len(eqPresets) - 1
+	case m.eqPresetIdx == 0:
+		m.eqPresetIdx = -1
+	default:
+		m.eqPresetIdx--
+	}
+	if m.eqPresetIdx < 0 {
+		m.applyEQBands(m.eqCustomBands)
+		return
+	}
+	m.applyEQPreset()
+}
+
 // saveEQ persists the current EQ state (preset name and band values) to config.
 func (m *Model) saveEQ() {
-	name := m.EQPresetName()
-	if err := m.configSaver.Save("eq_preset", fmt.Sprintf("%q", name)); err != nil {
-		m.status.Showf(statusTTLDefault, "Config save failed: %s", err)
-	}
-	bands := m.player.EQBands()
-	parts := make([]string, len(bands))
-	for i, g := range bands {
-		parts[i] = strconv.FormatFloat(g, 'f', -1, 64)
-	}
-	eqVal := "[" + strings.Join(parts, ", ") + "]"
-	if err := m.configSaver.Save("eq", eqVal); err != nil {
-		m.status.Showf(statusTTLDefault, "Config save failed: %s", err)
-	}
+	_ = m.saveConfigString("eq_preset", m.EQPresetName())
+	_ = m.saveConfigFloats("eq", m.eqCustomBands[:])
 }
 
 // saveSpeed persists the current playback speed to the config file.
 func (m *Model) saveSpeed() {
-	speed := m.player.Speed()
-	if err := m.configSaver.Save("speed", fmt.Sprintf("%.2f", speed)); err != nil {
-		m.status.Showf(statusTTLDefault, "Config save failed: %s", err)
-	}
+	_ = m.saveConfigFloat("speed", m.player.Speed(), 2)
 }
 
 func (m *Model) changeSpeed(delta float64) {
-	m.player.SetSpeed(m.player.Speed() + delta)
+	m.setSpeed(m.player.Speed() + delta)
+}
+
+// setSpeed changes the playback speed now and saves it after
+// speedSaveDebounce, so a run of changes writes the config once.
+func (m *Model) setSpeed(ratio float64) {
+	m.player.SetSpeed(ratio)
 	m.speedSaveAfter = speedSaveDebounce
+}
+
+// scheduleEQSave mirrors speed persistence: audio changes immediately while
+// repeated cursor adjustments collapse into one config write.
+func (m *Model) scheduleEQSave() {
+	m.eqSaveAfter = eqSaveDebounce
 }
 
 func (m *Model) tickPendingSpeedSave(dt time.Duration) {
@@ -110,4 +149,24 @@ func (m *Model) flushPendingSpeedSave() {
 	}
 	m.speedSaveAfter = 0
 	m.saveSpeed()
+}
+
+func (m *Model) tickPendingEQSave(dt time.Duration) {
+	if m.eqSaveAfter <= 0 {
+		return
+	}
+	m.eqSaveAfter -= dt
+	if m.eqSaveAfter > 0 {
+		return
+	}
+	m.eqSaveAfter = 0
+	m.saveEQ()
+}
+
+func (m *Model) flushPendingEQSave() {
+	if m.eqSaveAfter <= 0 {
+		return
+	}
+	m.eqSaveAfter = 0
+	m.saveEQ()
 }

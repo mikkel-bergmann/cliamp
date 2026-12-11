@@ -9,7 +9,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/bjarneo/cliamp/internal/fuzzy"
-	"github.com/bjarneo/cliamp/player"
 	"github.com/bjarneo/cliamp/playlist"
 	"github.com/bjarneo/cliamp/resolve"
 )
@@ -29,47 +28,29 @@ type fbTracksResolvedMsg struct {
 	replace        bool
 	toPlaylist     bool
 	targetPlaylist string
+	queue          uint64 // the queue generation when a replace started
+	err            error
 }
 
 func (m *Model) fbCount() int {
-	if m.fileBrowser.searching || m.fileBrowser.search != "" {
-		return len(m.fileBrowser.filtered)
-	}
-	return len(m.fileBrowser.entries)
+	return m.fileBrowser.viewCount(len(m.fileBrowser.entries))
 }
 
 func (m *Model) fbEntry(idx int) fbEntry {
-	if m.fileBrowser.searching || m.fileBrowser.search != "" {
+	if m.fileBrowser.isFiltered() {
 		return m.fileBrowser.entries[m.fileBrowser.filtered[idx]]
 	}
 	return m.fileBrowser.entries[idx]
 }
 
-func (m Model) fbHelpLine() string {
-	if m.fileBrowser.searching {
-		return helpKey("Enter", "Confirm ") + helpKey("Esc", "Cancel ") + helpKey("Type", "Filter")
-	}
-	help := helpKey("←↓↑→", "Navigate ") + helpKey("Enter", "Open ") + helpKey("/", "Filter ") +
-		helpKey("Spc", "Select ") + helpKey("a", "All ") +
-		helpKey("←", "Back ") + helpKey("~.", "Home/Cwd ")
-	if os.PathSeparator == '\\' {
-		help += helpKey("AltCZ", "Drive ")
-	}
-	if len(m.fileBrowser.selected) > 0 {
-		if m.fileBrowser.targetPlaylist == "" {
-			help += helpKey("w", "Playlist ") + helpKey("R", "Replace ")
-		} else {
-			help += helpKey("Enter", "Add to "+m.fileBrowser.targetPlaylist+" ")
-		}
-	}
-	help += helpKey("Esc", "Close")
-	return help
-}
-
 // fbVisible returns the file-browser list height. The browser renders inline in
 // the playlist region, so it shares the playlist's row budget.
 func (m *Model) fbVisible() int {
-	return m.effectivePlaylistVisible()
+	visible := m.effectivePlaylistVisible()
+	if m.fileBrowser.err != "" {
+		return max(1, visible-1)
+	}
+	return visible
 }
 
 // fbMaybeAdjustScroll keeps the cursor visible in the current file-browser window.
@@ -98,14 +79,11 @@ func (m *Model) openFileBrowser() {
 			}
 		}
 	}
-	m.fileBrowser.cursor = 0
-	m.fileBrowser.scroll = 0
+	m.fileBrowser.filterList = filterList{}
 	m.fileBrowser.selected = make(map[string]bool)
 	m.fileBrowser.err = ""
-	m.fileBrowser.searching = false
-	m.fileBrowser.search = ""
-	m.fileBrowser.filtered = nil
 	m.fileBrowser.targetPlaylist = ""
+	m.fileBrowser.confirmReplace = false
 	m.loadFBDir()
 	m.fileBrowser.visible = true
 }
@@ -118,11 +96,7 @@ func (m *Model) openFileBrowserForPlaylist(name string) {
 // loadFBDir reads the current directory and populates fbEntries.
 func (m *Model) loadFBDir() {
 	m.fileBrowser.err = ""
-	m.fileBrowser.cursor = 0
-	m.fileBrowser.scroll = 0
-	m.fileBrowser.searching = false
-	m.fileBrowser.search = ""
-	m.fileBrowser.filtered = nil
+	m.fileBrowser.filterList = filterList{}
 	clear(m.fileBrowser.selected)
 
 	// Reuse internal memory buffer of m.fileBrowser.entries.
@@ -154,27 +128,35 @@ func (m *Model) loadFBDir() {
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
+		fullPath := filepath.Join(m.fileBrowser.dir, name)
 		// Detect directories and directory-like entries.
 		dirType := "" // Name suffix for directories and some non-regular file types.
+		isAudio := false
 		if e.IsDir() {
 			dirType = "/"
 		} else if !e.Type().IsRegular() {
-			if e.Type()&os.ModeSymlink != 0 && !player.SupportedExts[strings.ToLower(filepath.Ext(name))] {
-				// Treat symlink as a directory unless it points to media file.
-				// os.DirEntry has no option to test the type of object symlink points to.
-				dirType = "@"
+			if e.Type()&os.ModeSymlink != 0 {
+				if info, statErr := os.Stat(fullPath); statErr == nil {
+					if info.IsDir() {
+						dirType = "@"
+					} else if info.Mode().IsRegular() {
+						isAudio = playlist.IsAudioFile(name)
+					}
+				}
 			} else if os.PathSeparator == '\\' && e.Type()&os.ModeIrregular != 0 {
 				// Try to support directory junctions on Windows (mklink /J).
 				// Go do not support such files, it treats them as os.ModeIrregular (?---------).
 				dirType = "?"
 			}
+		} else {
+			isAudio = playlist.IsAudioFile(name)
 		}
 		// Add entry to m.fileBrowser.entries or to files slice
 		if dirType != "" {
 			full := name + dirType
 			m.fileBrowser.entries = append(m.fileBrowser.entries, fbEntry{
 				name:  full,
-				path:  filepath.Join(m.fileBrowser.dir, name),
+				path:  fullPath,
 				isDir: true,
 			})
 		} else {
@@ -183,8 +165,8 @@ func (m *Model) loadFBDir() {
 			}
 			files = append(files, fbEntry{
 				name:    name,
-				path:    filepath.Join(m.fileBrowser.dir, name),
-				isAudio: player.SupportedExts[strings.ToLower(filepath.Ext(name))],
+				path:    fullPath,
+				isAudio: isAudio,
 			})
 		}
 	}
@@ -199,7 +181,7 @@ func (m *Model) fbUpdateFilter() {
 	m.fileBrowser.filtered = nil
 	m.fileBrowser.cursor = 0
 	m.fileBrowser.scroll = 0
-	if m.fileBrowser.search == "" {
+	if m.fileBrowser.filter == "" {
 		for i, e := range m.fileBrowser.entries {
 			if !e.isParent {
 				m.fileBrowser.filtered = append(m.fileBrowser.filtered, i)
@@ -213,7 +195,7 @@ func (m *Model) fbUpdateFilter() {
 		if e.isParent {
 			continue
 		}
-		if score, ok := fuzzy.Match(m.fileBrowser.search, e.name); ok {
+		if score, ok := fuzzy.Match(m.fileBrowser.filter, e.name); ok {
 			matches = append(matches, match{i, score})
 		}
 	}
@@ -226,146 +208,72 @@ func (m *Model) fbUpdateFilter() {
 }
 
 func (m *Model) handleFileBrowserSearchKey(msg tea.KeyPressMsg) tea.Cmd {
-	switch msg.String() {
-	case "ctrl+c":
-		m.fileBrowser.visible = false
-		return m.quit()
-	case "esc":
-		m.fileBrowser.searching = false
-		m.fileBrowser.search = ""
-		m.fileBrowser.filtered = nil
-		m.fileBrowser.cursor = m.fileBrowser.savedCursor
-		m.fileBrowser.scroll = m.fileBrowser.savedScroll
-		return nil
-	case "enter":
-		m.fileBrowser.searching = false
-		if m.fileBrowser.search == "" {
-			m.fileBrowser.cursor = m.fileBrowser.savedCursor
-			m.fileBrowser.scroll = m.fileBrowser.savedScroll
-		}
-		return nil
-	case "down":
-		m.fileBrowser.searching = false
-		if m.fbCount() > 0 {
-			m.fileBrowser.cursor = 0
-			m.fbMaybeAdjustScroll(m.fbVisible())
-		}
-		return nil
-	case "backspace":
-		if m.fileBrowser.search != "" {
-			m.fileBrowser.search = removeLastRune(m.fileBrowser.search)
-			m.fbUpdateFilter()
-		} else {
-			m.fileBrowser.searching = false
-			m.fileBrowser.cursor = m.fileBrowser.savedCursor
-			m.fileBrowser.scroll = m.fileBrowser.savedScroll
-		}
-		return nil
-	case "space":
-		m.fileBrowser.search += " "
-		m.fbUpdateFilter()
-		return nil
-	}
-
-	if len(msg.Text) > 0 {
-		m.fileBrowser.search += msg.Text
-		m.fbUpdateFilter()
+	if m.filterKey(&m.fileBrowser.filterList, "file-browser-search", msg, len(m.fileBrowser.entries), m.fbUpdateFilter) {
+		m.fbMaybeAdjustScroll(m.fbVisible())
 	}
 	return nil
 }
 
 // handleFileBrowserKey processes key presses while the file browser is open.
 func (m *Model) handleFileBrowserKey(msg tea.KeyPressMsg) tea.Cmd {
-	if m.fileBrowser.searching {
+	if m.fileBrowser.filtering {
 		return m.handleFileBrowserSearchKey(msg)
 	}
+	if m.fileBrowser.confirmReplace {
+		switch msg.String() {
+		case "enter":
+			m.fileBrowser.confirmReplace = false
+			return m.fbConfirm(true)
+		case "esc", "R":
+			m.fileBrowser.confirmReplace = false
+		default:
+			m.status.Show("Enter confirms replace, Esc cancels.", statusTTLShort)
+		}
+		return nil
+	}
 
+	key := msg.String()
+	if (key == "up" || key == "k") && m.fileBrowser.filter != "" && m.fileBrowser.cursor == 0 {
+		m.fileBrowser.filtering = true
+		return nil
+	}
+	if visible := m.fbVisible(); stepListCursor(key, &m.fileBrowser.cursor, m.fbCount(), visible) {
+		m.fbMaybeAdjustScroll(visible)
+		return nil
+	}
 	var cd string
-	switch msg.String() {
-	case "ctrl+c":
-		m.fileBrowser.visible = false
-		return m.quit()
-
+	switch key {
 	case "esc", "o", "q":
 		m.fileBrowser.visible = false
-		m.fileBrowser.searching = false
-		m.fileBrowser.search = ""
-		m.fileBrowser.filtered = nil
+		m.fileBrowser.clearFilter()
+		if m.fileBrowser.targetPlaylist != "" {
+			// Esc acts as "done": commit anything still selected, then
+			// refresh the provider pane so track/dir counts update.
+			return m.fbCommitAndRefresh()
+		}
 
 	case "ctrl+x":
 		m.toggleExpandedView()
 		m.fbMaybeAdjustScroll(m.fbVisible())
 
 	case "/":
-		m.fileBrowser.savedCursor = m.fileBrowser.cursor
-		m.fileBrowser.savedScroll = m.fileBrowser.scroll
-		m.fileBrowser.searching = true
-		m.fileBrowser.search = ""
+		m.fileBrowser.beginFilter()
 		m.fbUpdateFilter()
 		return nil
 
-	case "up", "k":
-		if m.fileBrowser.search != "" && m.fileBrowser.cursor == 0 {
-			m.fileBrowser.searching = true
-			return nil
-		}
-		count := m.fbCount()
-		if m.fileBrowser.cursor > 0 {
-			m.fileBrowser.cursor--
-		} else if count > 0 {
-			m.fileBrowser.cursor = count - 1
-		}
-		m.fbMaybeAdjustScroll(m.fbVisible())
+	case "right", "l":
+		return m.fbDescend()
 
-	case "down", "j":
-		count := m.fbCount()
-		if m.fileBrowser.cursor < count-1 {
-			m.fileBrowser.cursor++
-		} else if count > 0 {
-			m.fileBrowser.cursor = 0
-		}
-		m.fbMaybeAdjustScroll(m.fbVisible())
-
-	case "pgup", "ctrl+u":
-		if m.fileBrowser.cursor > 0 {
-			visible := m.fbVisible()
-			m.fileBrowser.cursor -= min(m.fileBrowser.cursor, visible)
-			m.fbMaybeAdjustScroll(visible)
-		}
-
-	case "pgdown", "ctrl+d":
-		count := m.fbCount()
-		if m.fileBrowser.cursor < count-1 {
-			visible := m.fbVisible()
-			m.fileBrowser.cursor = min(count-1, m.fileBrowser.cursor+visible)
-			m.fbMaybeAdjustScroll(visible)
-		}
-
-	case "enter", "right", "l":
+	case "enter":
 		if len(m.fileBrowser.selected) > 0 {
+			if m.fileBrowser.targetPlaylist != "" {
+				// Adding to a playlist: refresh the list so track/dir
+				// counts update right away.
+				return m.fbCommitAndRefresh()
+			}
 			return m.fbConfirm(false)
 		}
-		if m.fileBrowser.cursor < m.fbCount() {
-			e := m.fbEntry(m.fileBrowser.cursor)
-			if e.isDir {
-				cd = m.fileBrowser.dir
-				m.fileBrowser.dir = e.path
-				m.loadFBDir()
-				if e.name == ".." {
-					// cd .. and reveal previous directory name in list
-					for i := range m.fileBrowser.entries {
-						if m.fileBrowser.entries[i].path == cd {
-							m.fileBrowser.cursor = i
-							break
-						}
-					}
-					m.fbMaybeAdjustScroll(m.fbVisible())
-				}
-			} else if e.isAudio {
-				m.fileBrowser.selected[e.path] = true
-				return m.fbConfirm(false)
-			}
-		}
+		return m.fbDescend()
 
 	case "backspace", "left", "h":
 		cd = m.fileBrowser.dir
@@ -431,21 +339,19 @@ func (m *Model) handleFileBrowserKey(msg tea.KeyPressMsg) tea.Cmd {
 			}
 		}
 
-	case "home", "g":
-		m.fileBrowser.cursor = 0
-		m.fbMaybeAdjustScroll(m.fbVisible())
-
-	case "end", "G":
-		count := m.fbCount()
-		if count > 0 {
-			m.fileBrowser.cursor = count - 1
-		}
-		m.fbMaybeAdjustScroll(m.fbVisible())
-
 	case "R":
-		if len(m.fileBrowser.selected) > 0 && m.fileBrowser.targetPlaylist == "" {
-			return m.fbConfirm(true)
+		if m.fileBrowser.targetPlaylist != "" {
+			return nil
 		}
+		if len(m.fileBrowser.selected) == 0 {
+			m.status.Warning("Select files first (Space).", statusTTLDefault)
+			return nil
+		}
+		if m.playlist != nil && m.playlist.Len() > 0 {
+			m.fileBrowser.confirmReplace = true
+			return nil
+		}
+		return m.fbConfirm(true)
 
 	case "w":
 		if len(m.fileBrowser.selected) > 0 && m.fileBrowser.targetPlaylist == "" {
@@ -453,10 +359,17 @@ func (m *Model) handleFileBrowserKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		if m.fileBrowser.cursor < m.fbCount() && m.fileBrowser.targetPlaylist == "" {
 			e := m.fbEntry(m.fileBrowser.cursor)
-			if e.isAudio || e.isDir {
+			if !e.isParent && (e.isAudio || e.isDir) {
 				m.fileBrowser.selected[e.path] = true
 				return m.fbConfirmToPlaylist()
 			}
+		}
+
+	case "D":
+		// Add the selected directory (or the current directory) as a [[dir]]
+		// source on the target playlist instead of expanding it into tracks.
+		if m.fileBrowser.targetPlaylist != "" {
+			m.fbAddDirSource()
 		}
 	}
 
@@ -472,10 +385,58 @@ func (m *Model) handleFileBrowserKey(msg tea.KeyPressMsg) tea.Cmd {
 	return nil
 }
 
+// fbCommitAndRefresh confirms the pending selection and re-pulls the provider
+// playlist list so dirs/tracks/duration counts reflect the write. Used when
+// the browser is targeted at a playlist (Enter confirm or Esc-as-done).
+func (m *Model) fbCommitAndRefresh() tea.Cmd {
+	cmd := m.fbConfirm(false)
+	if cmd == nil {
+		// Directory-only commit: the write landed synchronously, so pull
+		// playlist counts now. A resolver command refreshes from its
+		// fbTracksResolvedMsg handler instead — batching a fetch here
+		// would read Playlists() before the tracks are written.
+		return m.refreshPaneAfterLocalWrite()
+	}
+	return cmd
+}
+
+// fbDescend opens the directory under the cursor (or plays a highlighted
+// audio file immediately). Shared by l/→ and Enter. Returns the async
+// track-resolution command when the descend confirmed a selection.
+func (m *Model) fbDescend() tea.Cmd {
+	if m.fileBrowser.cursor >= m.fbCount() {
+		return nil
+	}
+	e := m.fbEntry(m.fileBrowser.cursor)
+	if e.isDir {
+		cd := m.fileBrowser.dir
+		m.fileBrowser.dir = e.path
+		m.loadFBDir()
+		if e.name == ".." {
+			// cd .. and reveal previous directory name in list
+			for i := range m.fileBrowser.entries {
+				if m.fileBrowser.entries[i].path == cd {
+					m.fileBrowser.cursor = i
+					break
+				}
+			}
+			m.fbMaybeAdjustScroll(m.fbVisible())
+		}
+	} else if e.isAudio {
+		m.fileBrowser.selected[e.path] = true
+		return m.fbConfirm(false)
+	}
+	return nil
+}
+
 // fbConfirm collects selected paths, closes the overlay, and returns an async
 // command that resolves the paths into tracks. Paths are emitted in the
 // directory listing's natural (alphabetical) order so albums play in track
 // order rather than the random map iteration order.
+//
+// When the browser targets a playlist, selected directories become [[dir]]
+// sources instead of being expanded into explicit tracks; only audio files
+// are resolved as tracks.
 func (m *Model) fbConfirm(replace bool) tea.Cmd {
 	paths := make([]string, 0, len(m.fileBrowser.selected))
 	for _, e := range m.fileBrowser.entries {
@@ -484,15 +445,52 @@ func (m *Model) fbConfirm(replace bool) tea.Cmd {
 		}
 	}
 	m.fileBrowser.visible = false
+	if len(paths) == 0 {
+		return nil
+	}
 
 	target := m.fileBrowser.targetPlaylist
+	if target != "" && plMgrVirtualPlaylistName(target) == "" {
+		paths = m.fbSplitDirSources(target, paths)
+		if len(paths) == 0 {
+			return nil
+		}
+	}
+
+	var queue uint64
+	if replace {
+		queue = nextRequest(&m.requests.queue)
+	}
 	return func() tea.Msg {
 		r, err := resolve.Args(paths)
 		if err != nil {
-			return err
+			return fbTracksResolvedMsg{err: err, replace: replace, queue: queue}
 		}
-		return fbTracksResolvedMsg{tracks: r.Tracks, replace: replace, targetPlaylist: target}
+		return fbTracksResolvedMsg{tracks: r.Tracks, replace: replace, targetPlaylist: target, queue: queue}
 	}
+}
+
+// fbSplitDirSources adds every directory in paths to target as a [[dir]]
+// source and returns the remaining audio-file paths. Paths that are neither an
+// entry in the current listing nor directories (e.g. loose files already
+// gone from disk) stay untouched for resolution to report.
+func (m *Model) fbSplitDirSources(target string, paths []string) []string {
+	isDir := make(map[string]bool, len(m.fileBrowser.entries))
+	for _, e := range m.fileBrowser.entries {
+		isDir[e.path] = e.isDir && !e.isParent
+	}
+	var dirs, files []string
+	for _, p := range paths {
+		if isDir[p] {
+			dirs = append(dirs, p)
+		} else {
+			files = append(files, p)
+		}
+	}
+	if len(dirs) > 0 {
+		m.plMgrAddDirSources(target, dirs)
+	}
+	return files
 }
 
 func (m *Model) fbConfirmToPlaylist() tea.Cmd {
@@ -507,7 +505,7 @@ func (m *Model) fbConfirmToPlaylist() tea.Cmd {
 	return func() tea.Msg {
 		r, err := resolve.Args(paths)
 		if err != nil {
-			return err
+			return fbTracksResolvedMsg{err: err}
 		}
 		return fbTracksResolvedMsg{tracks: r.Tracks, toPlaylist: true}
 	}

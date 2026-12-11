@@ -13,6 +13,7 @@ import (
 	"github.com/dhowden/tag"
 
 	"github.com/bjarneo/cliamp/internal/appdir"
+	"github.com/bjarneo/cliamp/internal/fileutil"
 )
 
 const (
@@ -47,8 +48,8 @@ func RefreshEmbeddedMetadata(track Track) Track {
 	return track
 }
 
-// readTags reads embedded metadata (ID3v2, Vorbis comments, MP4 atoms) from
-// a local audio file and returns a Track. Falls back to filename parsing if
+// readTags reads embedded metadata (ID3v2, Vorbis comments, MP4 atoms, WAV
+// INFO lists) from a local audio file and returns a Track. Falls back to filename parsing if
 // tag reading fails or the tags contain no title.
 func readTags(path string) Track {
 	t, _ := readTagsWithOptions(path, false)
@@ -64,6 +65,9 @@ func readTagsWithOptions(path string, cacheArt bool) (Track, bool) {
 
 	m, err := tag.ReadFrom(f)
 	if err != nil || m == nil {
+		if t, ok := readWAVInfo(f, path); ok {
+			return t, true
+		}
 		return TrackFromFilename(path), true
 	}
 
@@ -91,6 +95,9 @@ func readTagsWithOptions(path string, cacheArt bool) (Track, bool) {
 	return t, true
 }
 
+// runAlbumArtCleanup evicts old cache files after a write. Tests can replace it.
+var runAlbumArtCleanup = cleanupAlbumArtCache
+
 func cacheAlbumArt(picture *tag.Picture) string {
 	if picture == nil || len(picture.Data) == 0 {
 		return ""
@@ -100,7 +107,7 @@ func cacheAlbumArt(picture *tag.Picture) string {
 		return ""
 	}
 	artDir := filepath.Join(dir, albumArtCacheDir)
-	if err := os.MkdirAll(artDir, 0o755); err != nil {
+	if err := os.MkdirAll(artDir, 0o700); err != nil {
 		return ""
 	}
 
@@ -110,13 +117,12 @@ func cacheAlbumArt(picture *tag.Picture) string {
 	if _, err := os.Stat(path); err == nil {
 		now := time.Now()
 		_ = os.Chtimes(path, now, now)
-		cleanupAlbumArtCache(artDir, albumArtCacheMaxBytes, path)
 		return fileURL(path)
 	}
-	if err := os.WriteFile(path, picture.Data, 0o644); err != nil {
+	if err := fileutil.WriteFileAtomicInExistingDir(path, picture.Data, 0o600); err != nil {
 		return ""
 	}
-	cleanupAlbumArtCache(artDir, albumArtCacheMaxBytes, path)
+	runAlbumArtCleanup(artDir, albumArtCacheMaxBytes, path)
 	return fileURL(path)
 }
 
@@ -194,7 +200,13 @@ func fileURL(path string) string {
 	if err != nil {
 		abs = path
 	}
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
+	slashed := filepath.ToSlash(abs)
+	// Windows drive-letter paths (C:/...) have no leading slash; prepend one so
+	// url.URL renders the RFC 8089 form file:///C:/... instead of file://C:/...
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	u := url.URL{Scheme: "file", Path: slashed}
 	return u.String()
 }
 

@@ -9,11 +9,52 @@ import (
 	"github.com/bjarneo/cliamp/config"
 )
 
-// sectionsHandler returns a handler that serves a single music section.
+const testServerID = "srv-1"
+
+// withIdentity answers the Plex /identity probe used to build and check
+// token-free track paths, and delegates every other request to handler.
+func withIdentity(t *testing.T, handler http.HandlerFunc) http.HandlerFunc {
+	t.Helper()
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/identity" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"MediaContainer":{"machineIdentifier":"` + testServerID + `"}}`))
+			return
+		}
+		handler(w, r)
+	}
+}
+
+// sectionsHandler returns a handler that serves a single music section
+// plus one audio playlist (and one video playlist that must be filtered out).
 func sectionsHandler(t *testing.T) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.URL.Path == "/identity":
+			w.Write([]byte(`{"MediaContainer":{"machineIdentifier":"` + testServerID + `"}}`))
+		case strings.HasSuffix(r.URL.Path, "/playlists/24872/items"):
+			w.Write([]byte(`{
+				"MediaContainer": {
+					"totalSize": 1,
+					"Metadata": [
+						{
+							"ratingKey":"300","title":"Highway to Hell","grandparentTitle":"AC/DC",
+							"parentTitle":"Highway to Hell","parentYear":1979,"index":1,"duration":208000,
+							"Media":[{"Part":[{"key":"/library/parts/3/333/HighwayToHell.flac"}]}]
+						}
+					]
+				}
+			}`))
+		case strings.HasSuffix(r.URL.Path, "/playlists"):
+			w.Write([]byte(`{
+				"MediaContainer": {
+					"Metadata": [
+						{"ratingKey":"24872","title":"GOOD","smart":true,"playlistType":"audio","leafCount":3,"duration":600000},
+						{"ratingKey":"9001","title":"Movies","smart":false,"playlistType":"video","leafCount":5,"duration":9000000}
+					]
+				}
+			}`))
 		case strings.HasSuffix(r.URL.Path, "/library/sections"):
 			w.Write([]byte(`{"MediaContainer":{"Directory":[{"key":"3","type":"artist","title":"Music"}]}}`))
 		case strings.HasSuffix(r.URL.Path, "/library/sections/3/all"):
@@ -73,25 +114,45 @@ func TestProvider_Playlists(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Playlists() error: %v", err)
 	}
-	if len(lists) != 2 {
-		t.Fatalf("expected 2 playlists, got %d", len(lists))
+	if len(lists) != 3 {
+		t.Fatalf("expected 3 entries (1 playlist + 2 albums), got %d", len(lists))
 	}
 
-	// Check first album entry
-	if lists[0].ID != "100" {
-		t.Errorf("lists[0].ID = %q, want %q", lists[0].ID, "100")
+	// First entry is the audio playlist, tagged with its section.
+	if lists[0].ID != "pl:24872" {
+		t.Errorf("lists[0].ID = %q, want %q", lists[0].ID, "pl:24872")
 	}
-	if !strings.Contains(lists[0].Name, "Miles Davis") {
-		t.Errorf("lists[0].Name %q missing artist", lists[0].Name)
+	if lists[0].Name != "GOOD" {
+		t.Errorf("lists[0].Name = %q, want %q", lists[0].Name, "GOOD")
 	}
-	if !strings.Contains(lists[0].Name, "Kind of Blue") {
-		t.Errorf("lists[0].Name %q missing album title", lists[0].Name)
+	if lists[0].TrackCount != 3 {
+		t.Errorf("lists[0].TrackCount = %d, want 3", lists[0].TrackCount)
 	}
-	if !strings.Contains(lists[0].Name, "1959") {
-		t.Errorf("lists[0].Name %q missing year", lists[0].Name)
+	if lists[0].DurationSecs != 600 {
+		t.Errorf("lists[0].DurationSecs = %d, want 600", lists[0].DurationSecs)
 	}
-	if lists[0].TrackCount != 5 {
-		t.Errorf("lists[0].TrackCount = %d, want 5", lists[0].TrackCount)
+	if lists[0].Section != "Playlists" {
+		t.Errorf("lists[0].Section = %q, want %q", lists[0].Section, "Playlists")
+	}
+
+	// Then the albums from the music library.
+	if lists[1].ID != "100" {
+		t.Errorf("lists[1].ID = %q, want %q", lists[1].ID, "100")
+	}
+	if !strings.Contains(lists[1].Name, "Miles Davis") {
+		t.Errorf("lists[1].Name %q missing artist", lists[1].Name)
+	}
+	if !strings.Contains(lists[1].Name, "Kind of Blue") {
+		t.Errorf("lists[1].Name %q missing album title", lists[1].Name)
+	}
+	if !strings.Contains(lists[1].Name, "1959") {
+		t.Errorf("lists[1].Name %q missing year", lists[1].Name)
+	}
+	if lists[1].TrackCount != 5 {
+		t.Errorf("lists[1].TrackCount = %d, want 5", lists[1].TrackCount)
+	}
+	if lists[1].Section != "Albums" {
+		t.Errorf("lists[1].Section = %q, want %q", lists[1].Section, "Albums")
 	}
 }
 
@@ -103,6 +164,8 @@ func TestProvider_Playlists_Cached(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case strings.HasSuffix(r.URL.Path, "/playlists"):
+			w.Write([]byte(`{"MediaContainer":{"Metadata":[]}}`))
 		case strings.HasSuffix(r.URL.Path, "/library/sections"):
 			w.Write([]byte(`{"MediaContainer":{"Directory":[{"key":"3","type":"artist","title":"Music"}]}}`))
 		case strings.HasSuffix(r.URL.Path, "/library/sections/3/all"):
@@ -175,19 +238,171 @@ func TestProvider_Tracks(t *testing.T) {
 	if !tr.Stream {
 		t.Error("Stream = false, want true")
 	}
-	if !strings.HasPrefix(tr.Path, srv.URL) {
-		t.Errorf("Path %q does not start with server URL", tr.Path)
+	if tr.Path != TrackURIPrefix+testServerID+":200" {
+		t.Errorf("Path = %q, want %q", tr.Path, TrackURIPrefix+testServerID+":200")
 	}
-	if !strings.Contains(tr.Path, "X-Plex-Token=tok") {
-		t.Errorf("Path %q missing X-Plex-Token", tr.Path)
+	got, err := p.ResolveSource(tr.Path)
+	if err != nil {
+		t.Fatalf("ResolveSource: %v", err)
 	}
-	if !strings.Contains(tr.Path, "/library/parts/1/111/SoWhat.flac") {
-		t.Errorf("Path %q missing part key", tr.Path)
+	if !strings.HasPrefix(got, srv.URL+"/library/parts/1/111/SoWhat.flac?") || !strings.Contains(got, "X-Plex-Token=tok") {
+		t.Errorf("ResolveSource = %q, want the authenticated part URL", got)
+	}
+}
+
+func TestProvider_Tracks_Playlist(t *testing.T) {
+	srv := httptest.NewServer(sectionsHandler(t))
+	defer srv.Close()
+
+	p := newProvider(NewClient(srv.URL, "tok"))
+	tracks, err := p.Tracks("pl:24872")
+	if err != nil {
+		t.Fatalf("Tracks(pl:...) error: %v", err)
+	}
+	if len(tracks) != 1 {
+		t.Fatalf("expected 1 track, got %d", len(tracks))
+	}
+
+	tr := tracks[0]
+	if tr.Title != "Highway to Hell" {
+		t.Errorf("Title = %q, want %q", tr.Title, "Highway to Hell")
+	}
+	if tr.Artist != "AC/DC" {
+		t.Errorf("Artist = %q, want %q", tr.Artist, "AC/DC")
+	}
+	if tr.Album != "Highway to Hell" {
+		t.Errorf("Album = %q, want %q", tr.Album, "Highway to Hell")
+	}
+	// Playlist items carry the album year as parentYear, with no year.
+	if tr.Year != 1979 {
+		t.Errorf("Year = %d, want the album's 1979", tr.Year)
+	}
+	if tr.DurationSecs != 208 {
+		t.Errorf("DurationSecs = %d, want 208", tr.DurationSecs)
+	}
+	if !tr.Stream {
+		t.Error("Stream = false, want true")
+	}
+	if tr.Path != TrackURIPrefix+testServerID+":300" {
+		t.Errorf("Path = %q, want %q", tr.Path, TrackURIPrefix+testServerID+":300")
+	}
+}
+
+// After a restart the queue holds only plex:track: paths. ResolveSource
+// reads the track's part from the server and adds the token.
+func TestProviderResolveSourceRestoresAfterRestart(t *testing.T) {
+	srv := httptest.NewServer(withIdentity(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/library/metadata/200" {
+			t.Errorf("path = %q, want the metadata lookup", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"MediaContainer":{"Metadata":[{"ratingKey":"200","Media":[{"Part":[{"key":"/library/parts/1/111/file.flac"}]}]}]}}`))
+	}))
+	defer srv.Close()
+
+	p := newProvider(NewClient(srv.URL, "tok"))
+	got, err := p.ResolveSource(TrackURIPrefix + testServerID + ":200")
+	if err != nil {
+		t.Fatalf("ResolveSource: %v", err)
+	}
+	if !strings.HasPrefix(got, srv.URL+"/library/parts/1/111/file.flac?") || !strings.Contains(got, "X-Plex-Token=tok") {
+		t.Fatalf("ResolveSource = %q, want the authenticated part URL", got)
+	}
+}
+
+// Refresh forgets the cached parts: a file replaced in Plex keeps its
+// ratingKey but gets a new part, and the next play must use the new one.
+func TestProviderRefreshForgetsParts(t *testing.T) {
+	part := "/library/parts/1/111/old.flac"
+	srv := httptest.NewServer(withIdentity(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"MediaContainer":{"Metadata":[{"ratingKey":"200","Media":[{"Part":[{"key":"` + part + `"}]}]}]}}`))
+	}))
+	defer srv.Close()
+
+	p := newProvider(NewClient(srv.URL, "tok"))
+	if _, err := p.ResolveSource(TrackURIPrefix + testServerID + ":200"); err != nil {
+		t.Fatalf("ResolveSource: %v", err)
+	}
+	part = "/library/parts/2/222/new.flac"
+	p.Refresh()
+	got, err := p.ResolveSource(TrackURIPrefix + testServerID + ":200")
+	if err != nil {
+		t.Fatalf("ResolveSource after Refresh: %v", err)
+	}
+	if !strings.HasPrefix(got, srv.URL+part+"?") {
+		t.Fatalf("ResolveSource after Refresh = %q, want the new part", got)
+	}
+}
+
+// A malformed path never reaches the server.
+func TestProviderResolveSourceRejectsBadPaths(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s", r.URL.Path)
+	}))
+	defer srv.Close()
+
+	p := newProvider(NewClient(srv.URL, "tok"))
+	for _, path := range []string{
+		TrackURIPrefix,
+		TrackURIPrefix + "../200",
+		TrackURIPrefix + "200?x=1",
+		TrackURIPrefix + testServerID + ":../200",
+		TrackURIPrefix + testServerID + ":200:extra",
+		"yandex:track:200",
+	} {
+		if _, err := p.ResolveSource(path); err == nil {
+			t.Errorf("ResolveSource(%q): got no error", path)
+		}
+	}
+}
+
+// A well-formed path saved from another server is refused instead of being
+// played against this one.
+func TestProviderResolveSourceRejectsOtherServer(t *testing.T) {
+	srv := httptest.NewServer(withIdentity(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s", r.URL.Path)
+	}))
+	defer srv.Close()
+
+	p := newProvider(NewClient(srv.URL, "tok"))
+	_, err := p.ResolveSource(TrackURIPrefix + "other-server:200")
+	if err == nil || !strings.Contains(err.Error(), "belongs to server") {
+		t.Fatalf("ResolveSource(other server) error = %v, want a server mismatch", err)
+	}
+}
+
+func TestProvider_Tracks_Playlist_NotCached(t *testing.T) {
+	callCount := 0
+	srv := httptest.NewServer(withIdentity(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/playlists/24872/items"):
+			callCount++
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"MediaContainer":{"totalSize":1,"Metadata":[{"ratingKey":"300","title":"Highway to Hell","grandparentTitle":"AC/DC","parentTitle":"Highway to Hell","index":1,"duration":208000,"Media":[{"Part":[{"key":"/library/parts/3/333/HighwayToHell.flac"}]}]}]}}`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	p := newProvider(NewClient(srv.URL, "tok"))
+	if _, err := p.Tracks("pl:24872"); err != nil {
+		t.Fatalf("first Tracks() error: %v", err)
+	}
+	if _, err := p.Tracks("pl:24872"); err != nil {
+		t.Fatalf("second Tracks() error: %v", err)
+	}
+	if callCount != 2 {
+		t.Errorf("expected playlist items endpoint called twice (smart playlists not cached), got %d", callCount)
 	}
 }
 
 func TestProvider_Tracks_SkipsMissingPart(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(withIdentity(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{
 			"MediaContainer": {
@@ -216,8 +431,10 @@ func TestProvider_Tracks_SkipsMissingPart(t *testing.T) {
 
 func TestProvider_Tracks_Cached(t *testing.T) {
 	callCount := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
+	srv := httptest.NewServer(withIdentity(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/library/metadata/99/children") {
+			callCount++
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"MediaContainer":{"Metadata":[{"ratingKey":"1","title":"T","Media":[{"Part":[{"key":"/p/1/1/f.mp3"}]}]}]}}`))
 	}))
@@ -290,6 +507,8 @@ func TestNewFromConfig_LibrariesWired(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch {
+				case strings.HasSuffix(r.URL.Path, "/playlists"):
+					w.Write([]byte(`{"MediaContainer":{"Metadata":[]}}`))
 				case strings.HasSuffix(r.URL.Path, "/library/sections"):
 					w.Write([]byte(`{"MediaContainer":{"Directory":[
 						{"key":"1","type":"artist","title":"Music"},
@@ -333,5 +552,17 @@ func TestNewFromConfig_LibrariesWired(t *testing.T) {
 				t.Fatalf("got %d playlists, want %d", len(lists), tt.wantLen)
 			}
 		})
+	}
+}
+
+func TestNewFromConfig_Account(t *testing.T) {
+	cfg := config.PlexConfig{
+		URL:      "https://old.plex.direct:32400",
+		Token:    "account-token",
+		ClientID: "client-1",
+		ServerID: "server-1",
+	}
+	if p := NewFromConfig(cfg); p == nil || p.client.account == nil {
+		t.Fatal("NewFromConfig() did not create an account-backed client")
 	}
 }

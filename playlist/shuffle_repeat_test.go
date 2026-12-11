@@ -141,46 +141,57 @@ func TestSetTrackOutOfBounds(t *testing.T) {
 	}
 }
 
-func TestToggleBookmark(t *testing.T) {
-	p := makePlaylist(3, false)
+func TestShuffledAddPreservesPrefixAndContainsAllTracks(t *testing.T) {
+	p := makePlaylist(10, true)
+	// Advance twice so p.pos == 2 and prefix [0..2] must stay untouched.
+	p.Next()
+	p.Next()
 
-	p.ToggleBookmark(0)
-	if !p.Tracks()[0].Bookmark {
-		t.Fatal("track 0 should be bookmarked")
-	}
-	if p.BookmarkCount() != 1 {
-		t.Fatalf("BookmarkCount() = %d, want 1", p.BookmarkCount())
+	p.mu.Lock()
+	prefixBefore := append([]int(nil), p.order[:p.pos+1]...)
+	p.mu.Unlock()
+
+	for i := range 20 {
+		p.Add(Track{Path: "/added", Title: string(rune('a' + i))})
 	}
 
-	p.ToggleBookmark(0) // toggle off
-	if p.Tracks()[0].Bookmark {
-		t.Fatal("track 0 should be unbookmarked")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.order) != 30 {
+		t.Fatalf("len(order) = %d, want 30", len(p.order))
 	}
-	if p.BookmarkCount() != 0 {
-		t.Fatalf("BookmarkCount() = %d, want 0", p.BookmarkCount())
+	for i, want := range prefixBefore {
+		if p.order[i] != want {
+			t.Fatalf("prefix changed at %d: got %d, want %d", i, p.order[i], want)
+		}
+	}
+	seen := make([]bool, 30)
+	for _, idx := range p.order {
+		if idx < 0 || idx >= 30 || seen[idx] {
+			t.Fatalf("invalid or duplicate index %d in order %v", idx, p.order)
+		}
+		seen[idx] = true
 	}
 }
 
-func TestToggleBookmarkOutOfBounds(t *testing.T) {
-	p := makePlaylist(3, false)
+func TestPeekNextAgreesWithShuffleWrapWhenQueueOnlyHasUnplayableTracks(t *testing.T) {
+	p := New()
+	p.Add(
+		Track{Path: "a.mp3", Title: "A"},
+		Track{Path: "b.mp3", Title: "B"},
+		Track{Path: "c.mp3", Title: "C", Unplayable: true},
+	)
+	p.SetRepeat(RepeatAll)
+	p.ToggleShuffle()
 
-	// Should be no-op, not panic
-	p.ToggleBookmark(-1)
-	p.ToggleBookmark(5)
+	// Move to the last slot in shuffle order and queue only an unplayable track.
+	p.mu.Lock()
+	p.pos = len(p.order) - 1
+	p.queuedIdx = -1
+	p.mu.Unlock()
+	p.Queue(2)
 
-	if p.BookmarkCount() != 0 {
-		t.Fatal("bookmarks were modified by out-of-bounds ToggleBookmark")
-	}
-}
-
-func TestBookmarkCount(t *testing.T) {
-	p := makePlaylist(5, false)
-
-	p.ToggleBookmark(0)
-	p.ToggleBookmark(2)
-	p.ToggleBookmark(4)
-
-	if got := p.BookmarkCount(); got != 3 {
-		t.Fatalf("BookmarkCount() = %d, want 3", got)
+	if _, ok := p.PeekNext(); ok {
+		t.Fatal("PeekNext() = true at shuffle wrap with only unplayable queued tracks, want false")
 	}
 }

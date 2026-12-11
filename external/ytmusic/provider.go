@@ -2,16 +2,28 @@ package ytmusic
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bjarneo/cliamp/applog"
 	"github.com/bjarneo/cliamp/playlist"
+	"github.com/bjarneo/cliamp/provider"
 
+	"golang.org/x/oauth2"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/youtube/v3"
+)
+
+var (
+	_ provider.Closer = (*YouTubeMusicProvider)(nil)
+	_ provider.Closer = (*YouTubeProvider)(nil)
+	_ provider.Closer = (*YouTubeAllProvider)(nil)
 )
 
 // itemInfo holds metadata for a single video in a playlist.
@@ -36,81 +48,161 @@ type baseProvider struct {
 	allPlaylists []playlistEntry             // cached raw playlist list
 	classified   map[string]bool             // playlist ID -> is music (from classify.go)
 	disk         *ytCache                    // lazy-loaded disk cache
+	cacheScope   string                      // immutable identity of the active OAuth account
 	authCancel   context.CancelFunc          // cancels any in-progress OAuth flow
+	authGen      uint64                      // counts sign-ins and closes, so stale flows do not install sessions
+	generation   uint64                      // bumped on refresh so in-flight fetches do not overwrite fresh caches
 }
 
 func newBase(session *Session, clientID, clientSecret string, hasCookies bool) *baseProvider {
+	cacheScope := storedOAuthCacheScope(strings.TrimSpace(clientID))
+	if session != nil && session.cacheScope != "" {
+		cacheScope = session.cacheScope
+	}
 	return &baseProvider{
 		session:      session,
 		clientID:     clientID,
 		clientSecret: clientSecret,
 		hasCookies:   hasCookies,
 		trackCache:   make(map[string][]playlist.Track),
+		cacheScope:   cacheScope,
 	}
 }
 
 // ensureDiskCache lazily loads the disk cache. Must be called under mu.
 func (b *baseProvider) ensureDiskCache() *ytCache {
 	if b.disk == nil {
-		b.disk = loadYTCache()
+		b.disk = loadYTCache(b.cacheScope)
 	}
 	return b.disk
 }
+
+// signIn runs the interactive sign-in. Tests replace it.
+var signIn = NewSession
 
 // initSession creates a session if one doesn't exist yet. If interactive is
 // false, only stored credentials are tried (returning ErrNeedsAuth on failure).
 // If interactive is true, a browser-based OAuth flow is started. Any previous
 // in-progress OAuth flow is cancelled first to free the callback port.
 func (b *baseProvider) initSession(interactive bool) error {
+	timeout := 30 * time.Second
+	if interactive {
+		timeout = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
 	b.mu.Lock()
 	if b.session != nil {
 		b.mu.Unlock()
 		return nil
 	}
-	// Cancel any previous in-progress auth attempt so the old listener
-	// on CallbackPort is released before we try to bind again.
-	if b.authCancel != nil {
-		b.authCancel()
-		b.authCancel = nil
-	}
 	clientID := b.clientID
 	clientSecret := b.clientSecret
-	b.mu.Unlock()
-
 	if clientID == "" {
+		b.mu.Unlock()
 		return fmt.Errorf("ytmusic: no client ID available")
 	}
+	// An interactive call cancels any previous in-progress auth attempt so
+	// the old listener on CallbackPort is released before it binds again.
+	// It registers its own flow in the same lock hold, so a newer call or
+	// close always finds the flow that runs. A silent call leaves a running
+	// browser flow alone.
+	gen := b.authGen
+	if interactive {
+		if b.authCancel != nil {
+			b.authCancel()
+		}
+		b.authGen++
+		gen = b.authGen
+		b.authCancel = cancel
+	}
+	b.mu.Unlock()
 
 	var sess *Session
 	var err error
 	if interactive {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		b.mu.Lock()
-		b.authCancel = cancel
-		b.mu.Unlock()
-
-		sess, err = NewSession(ctx, clientID, clientSecret)
-
-		b.mu.Lock()
-		b.authCancel = nil
-		b.mu.Unlock()
-		cancel()
+		sess, err = signIn(ctx, clientID, clientSecret)
 	} else {
-		sess, err = NewSessionSilent(context.Background(), clientID, clientSecret)
+		sess, err = NewSessionSilent(ctx, clientID, clientSecret)
+	}
+
+	b.mu.Lock()
+	current := b.authGen == gen
+	if interactive && current {
+		b.authCancel = nil
 	}
 	if err != nil {
-		if !interactive {
+		b.mu.Unlock()
+		if !interactive && isAuthErr(err) {
 			return playlist.ErrNeedsAuth
 		}
 		return err
 	}
-
-	b.mu.Lock()
-	if b.session == nil {
+	var discard *Session
+	if current && b.session == nil {
+		if b.cacheScope != sess.cacheScope {
+			b.allPlaylists = nil
+			b.classified = nil
+			clear(b.trackCache)
+		}
 		b.session = sess
+		b.cacheScope = sess.cacheScope
+		b.disk = nil
+	} else {
+		discard = sess
 	}
 	b.mu.Unlock()
+	if discard != nil {
+		discard.Close()
+	}
 	return nil
+}
+
+// isAuthErr reports whether err indicates missing, expired, or revoked OAuth
+// credentials requiring interactive re-authentication.
+func isAuthErr(err error) bool {
+	if errors.Is(err, playlist.ErrNeedsAuth) {
+		return true
+	}
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) {
+		if strings.EqualFold(retrieveErr.ErrorCode, "invalid_grant") {
+			return true
+		}
+		if retrieveErr.Response != nil && retrieveErr.Response.StatusCode == http.StatusUnauthorized {
+			return true
+		}
+	}
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) && apiErr.Code == http.StatusUnauthorized {
+		return true
+	}
+	return false
+}
+
+// mapErr translates YouTube Data API errors for sess into provider-level
+// errors. On an auth revocation (invalid_grant or HTTP 401), it clears the
+// cached session if it is still sess and returns playlist.ErrNeedsAuth.
+func (b *baseProvider) mapErr(sess *Session, err error) error {
+	if err == nil {
+		return nil
+	}
+	if isAuthErr(err) {
+		var toClose *Session
+		b.mu.Lock()
+		if b.session == sess {
+			toClose = b.session
+			b.session = nil
+			applog.UserWarn("ytmusic: session expired, sign in again")
+		}
+		b.mu.Unlock()
+		if toClose != nil {
+			toClose.Close()
+		}
+		return playlist.ErrNeedsAuth
+	}
+	return err
 }
 
 func (b *baseProvider) ensureSession() error { return b.initSession(false) }
@@ -121,6 +213,7 @@ func (b *baseProvider) authenticate() error  { return b.initSession(true) }
 // changes, and re-classifying costs API quota.
 func (b *baseProvider) refresh() {
 	b.mu.Lock()
+	b.generation++
 	b.allPlaylists = nil
 	b.classified = nil
 	clear(b.trackCache)
@@ -132,9 +225,13 @@ func (b *baseProvider) refresh() {
 	saveSnapshot(snap)
 }
 
+// close ends a sign-in in progress and drops the session. The three
+// providers share one base, and the Close of each one calls close, so close
+// must be safe to call more than once.
 func (b *baseProvider) close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.authGen++
 	if b.authCancel != nil {
 		b.authCancel()
 		b.authCancel = nil
@@ -158,7 +255,7 @@ func (b *baseProvider) fetchAndClassify() error {
 	// Try disk cache first — no session/auth needed if data is fresh.
 	dc := b.ensureDiskCache()
 	if dc.playlistsFresh() {
-		classified := loadClassification()
+		classified := loadClassification(b.cacheScope)
 		if classified != nil {
 			allClassified := true
 			for _, pl := range dc.Playlists {
@@ -184,6 +281,8 @@ func (b *baseProvider) fetchAndClassify() error {
 
 	b.mu.Lock()
 	sess := b.session
+	cacheScope := b.cacheScope
+	gen := b.generation
 	b.mu.Unlock()
 	if sess == nil {
 		return fmt.Errorf("ytmusic: session unavailable")
@@ -207,6 +306,9 @@ func (b *baseProvider) fetchAndClassify() error {
 
 		resp, err := call.Do()
 		if err != nil {
+			if mapped := b.mapErr(sess, err); mapped != err {
+				return mapped
+			}
 			return fmt.Errorf("ytmusic: list playlists: %w", err)
 		}
 
@@ -232,11 +334,11 @@ func (b *baseProvider) fetchAndClassify() error {
 	// Classify playlists (parallel, with disk cache).
 	// Pass nil to let classifyPlaylists load from disk itself —
 	// the earlier loadClassification() was skipped because cache was stale.
-	classified := classifyWithTimeout(svc, all, 60*time.Second, nil)
+	classified := classifyWithTimeout(svc, all, 60*time.Second, nil, cacheScope)
 
 	b.mu.Lock()
-	if b.allPlaylists != nil {
-		// Another goroutine completed fetchAndClassify while we were fetching.
+	if b.generation != gen || b.allPlaylists != nil {
+		// Refresh ran or another goroutine completed fetchAndClassify while we were fetching.
 		b.mu.Unlock()
 		return nil
 	}
@@ -288,6 +390,9 @@ func (b *baseProvider) tracks(playlistID string) ([]playlist.Track, error) {
 	// Check disk cache — avoids API call and auth if fresh.
 	dc := b.ensureDiskCache()
 	if tracks, ok := dc.tracksFresh(playlistID); ok {
+		if _, exists := b.trackCache[playlistID]; !exists && len(b.trackCache) >= maxTrackCacheEntries {
+			clear(b.trackCache)
+		}
 		b.trackCache[playlistID] = tracks
 		b.mu.Unlock()
 		return tracks, nil
@@ -301,6 +406,7 @@ func (b *baseProvider) tracks(playlistID string) ([]playlist.Track, error) {
 
 	b.mu.Lock()
 	sess := b.session
+	gen := b.generation
 	b.mu.Unlock()
 	if sess == nil {
 		return nil, fmt.Errorf("ytmusic: session unavailable")
@@ -323,6 +429,9 @@ func (b *baseProvider) tracks(playlistID string) ([]playlist.Track, error) {
 
 		resp, err := call.Do()
 		if err != nil {
+			if mapped := b.mapErr(sess, err); mapped != err {
+				return nil, mapped
+			}
 			return nil, fmt.Errorf("ytmusic: list playlist items: %w", err)
 		}
 
@@ -365,8 +474,15 @@ func (b *baseProvider) tracks(playlistID string) ([]playlist.Track, error) {
 		})
 	}
 
-	// Persist to in-memory and disk cache.
+	// Persist to in-memory and disk cache unless Refresh ran while fetching.
 	b.mu.Lock()
+	if b.generation != gen {
+		b.mu.Unlock()
+		return tracks, nil
+	}
+	if _, exists := b.trackCache[playlistID]; !exists && len(b.trackCache) >= maxTrackCacheEntries {
+		clear(b.trackCache)
+	}
 	b.trackCache[playlistID] = tracks
 	dc = b.ensureDiskCache()
 	dc.setTracks(playlistID, tracks)
@@ -490,7 +606,7 @@ type YouTubeProvider struct {
 
 func (p *YouTubeProvider) Name() string        { return "YouTube" }
 func (p *YouTubeProvider) Authenticate() error { return p.base.authenticate() }
-func (p *YouTubeProvider) Close()              { /* shared base; closed via music provider */ }
+func (p *YouTubeProvider) Close()              { p.base.close() }
 func (p *YouTubeProvider) Refresh()            { p.base.refresh() }
 func (p *YouTubeProvider) Tracks(id string) ([]playlist.Track, error) {
 	return p.base.tracks(id)
@@ -520,7 +636,7 @@ type YouTubeAllProvider struct {
 
 func (p *YouTubeAllProvider) Name() string        { return "YouTube (All)" }
 func (p *YouTubeAllProvider) Authenticate() error { return p.base.authenticate() }
-func (p *YouTubeAllProvider) Close()              { /* shared base; closed via music provider */ }
+func (p *YouTubeAllProvider) Close()              { p.base.close() }
 func (p *YouTubeAllProvider) Refresh()            { p.base.refresh() }
 func (p *YouTubeAllProvider) Tracks(id string) ([]playlist.Track, error) {
 	return p.base.tracks(id)
