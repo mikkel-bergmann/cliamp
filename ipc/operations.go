@@ -134,6 +134,7 @@ func DefaultOperationRegistry() *OperationRegistry {
 		{Name: "shuffle", Description: "set shuffle mode", Parameters: []string{"name"}},
 		{Name: "repeat", Description: "set repeat mode", Parameters: []string{"name"}},
 		{Name: "mono", Description: "set mono output", Parameters: []string{"name"}},
+		{Name: "mute", Description: "mute or unmute the local output", Parameters: []string{"name"}},
 		{Name: "eq", Description: "set an EQ preset or band", Parameters: []string{"name", "band", "value"}},
 		{Name: "device", Description: "list or switch audio devices", Parameters: []string{"name"}},
 		{Name: "theme", Description: "list or change themes", Parameters: []string{"name"}},

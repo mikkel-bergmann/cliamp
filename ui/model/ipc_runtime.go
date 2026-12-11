@@ -215,6 +215,8 @@ func (m *Model) handleV2Request(msg V2RequestMsg) tea.Cmd {
 		return m.handleV2Mode(msg.Jobs, msg.JobID, request)
 	case "repeat", "mono":
 		return m.handleV2Mode(msg.Jobs, msg.JobID, request)
+	case "mute":
+		return m.handleV2Mute(msg.Jobs, msg.JobID, request)
 	case "load":
 		request.Cmd = "provider.load"
 		request.Provider = "local"
@@ -543,6 +545,35 @@ func (m *Model) handleV2Mode(jobs *ipc.JobStore, jobID string, request ipc.Reque
 		value := m.player.Mono()
 		m.completeV2Job(jobs, jobID, ipc.Response{OK: true, Mono: &value})
 	}
+	return nil
+}
+
+// handleV2Mute silences the local output. The PCM stream tap sits before the
+// mute, so a remote device keeps receiving audio while the host is quiet.
+func (m *Model) handleV2Mute(jobs *ipc.JobStore, jobID string, request ipc.Request) tea.Cmd {
+	ms, ok := m.player.(interface {
+		SetMuted(bool)
+		Muted() bool
+	})
+	if !ok {
+		m.failV2Job(jobs, jobID, v2UnavailableError())
+		return nil
+	}
+	name := strings.ToLower(request.Name)
+	var on bool
+	switch name {
+	case "on":
+		on = true
+	case "off":
+		on = false
+	case "", "toggle":
+		on = !ms.Muted()
+	default:
+		m.failV2Job(jobs, jobID, v2InvalidParamsError())
+		return nil
+	}
+	ms.SetMuted(on)
+	m.completeV2Job(jobs, jobID, ipc.Response{OK: true})
 	return nil
 }
 

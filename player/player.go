@@ -110,6 +110,8 @@ type Player struct {
 	playing         atomic.Bool
 	paused          atomic.Bool
 	mono            atomic.Bool
+	pcm             *PCMHub
+	muted           atomic.Bool
 	resampleQuality int
 	bitDepth        int // 16 or 32
 	tapBufferFrames int
@@ -479,6 +481,10 @@ func (p *Player) playPipelineForGeneration(tp *trackPipeline, generation uint64)
 		t.SetEnabled(!p.tapDisabled.Load())
 		p.tap.Store(t)
 		s = &volumeStreamer{s: t, vol: &p.volume, mono: &p.mono, cachedDB: math.NaN()}
+		if p.pcm != nil {
+			s = &pcmStreamer{s: s, hub: p.pcm}
+		}
+		s = &muteStreamer{s: s, muted: &p.muted}
 		ctrl := &beep.Ctrl{Streamer: s}
 		p.ctrl = ctrl
 		p.started = true
@@ -1102,6 +1108,15 @@ func (p *Player) ToggleMono() {
 func (p *Player) Mono() bool {
 	return p.mono.Load()
 }
+
+// SetPCMHub attaches the streaming tap. Call it before the first track starts.
+func (p *Player) SetPCMHub(h *PCMHub) { p.pcm = h }
+
+// SetMuted silences the local output without silencing the PCM stream.
+func (p *Player) SetMuted(on bool) { p.muted.Store(on) }
+
+// Muted reports whether the local output is silenced.
+func (p *Player) Muted() bool { return p.muted.Load() }
 
 // SetEQBand sets a single EQ band's gain in dB, clamped to [-12, +12].
 // A NaN gain is ignored.
