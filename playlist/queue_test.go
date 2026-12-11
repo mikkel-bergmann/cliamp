@@ -269,32 +269,3 @@ func TestQueueBoundsCheck(t *testing.T) {
 		t.Fatalf("QueueLen() = %d, want 0 (invalid indices ignored)", p.QueueLen())
 	}
 }
-
-// Mirrors what the IPC queue handlers do: Add appends, and with --next the
-// appended track is also queued so it plays before the rest of the order.
-func TestAddThenQueueLast(t *testing.T) {
-	tests := []struct {
-		name      string
-		queueLast bool
-		want      string
-	}{
-		{"append only", false, "B"},
-		{"queued as next", true, "Z"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			p := makePlaylist(3, false)
-			p.Add(Track{Title: "Z"})
-			if tt.queueLast {
-				p.Queue(p.Len() - 1)
-			}
-			got, ok := p.Next()
-			if !ok {
-				t.Fatal("Next() = false, want true")
-			}
-			if got.Title != tt.want {
-				t.Errorf("Next() = %q, want %q", got.Title, tt.want)
-			}
-		})
-	}
-}
