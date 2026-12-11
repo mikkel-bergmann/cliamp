@@ -191,6 +191,15 @@ func run(overrides config.Overrides, positional []string, headless bool) error {
 		return err
 	}
 	defer closePlayer()
+	if dir, err := appdir.Dir(); err == nil {
+		hub := player.NewPCMHub(p.SampleRate())
+		p.SetPCMHub(hub)
+		if stopPCM, err := player.ServePCM(filepath.Join(dir, "pcm.sock"), hub); err == nil {
+			defer stopPCM()
+		} else {
+			applog.Warn("pcm stream socket unavailable: %v", err)
+		}
+	}
 	providers.registerPlayerHooks(p)
 	cfg.ApplyPlayer(p)
 	cfg.ApplyPlaylist(pl)
